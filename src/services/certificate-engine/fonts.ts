@@ -19,17 +19,33 @@ export function registerBundledFonts() {
       }
     }
 
-    const fontDefs = [
-      { file: "Times-Regular.ttf", fallbackFile: "PlayfairDisplay-Regular.ttf", base64: PLAYFAIR_REGULAR_BASE64, family: "Times New Roman", weight: "normal", style: "normal" },
-      { file: "Times-Bold.ttf", fallbackFile: "PlayfairDisplay-Bold.ttf", base64: PLAYFAIR_BOLD_BASE64, family: "Times New Roman", weight: "bold", style: "normal" },
-      { file: "Times-Regular.ttf", fallbackFile: "PlayfairDisplay-Regular.ttf", base64: PLAYFAIR_REGULAR_BASE64, family: "Times-Roman", weight: "normal", style: "normal" },
-      { file: "Times-Bold.ttf", fallbackFile: "PlayfairDisplay-Bold.ttf", base64: PLAYFAIR_BOLD_BASE64, family: "Times-Roman", weight: "bold", style: "normal" },
-      { file: "Times-Regular.ttf", fallbackFile: "PlayfairDisplay-Regular.ttf", base64: PLAYFAIR_REGULAR_BASE64, family: "Times", weight: "normal", style: "normal" },
-      { file: "Times-Bold.ttf", fallbackFile: "PlayfairDisplay-Bold.ttf", base64: PLAYFAIR_BOLD_BASE64, family: "Times", weight: "bold", style: "normal" },
-      { file: "Times-Regular.ttf", fallbackFile: "PlayfairDisplay-Regular.ttf", base64: PLAYFAIR_REGULAR_BASE64, family: "Playfair Display", weight: "normal", style: "normal" },
-      { file: "Times-Bold.ttf", fallbackFile: "PlayfairDisplay-Bold.ttf", base64: PLAYFAIR_BOLD_BASE64, family: "Playfair Display", weight: "bold", style: "normal" },
-      { file: "Times-Regular.ttf", fallbackFile: "PlayfairDisplay-Regular.ttf", base64: PLAYFAIR_REGULAR_BASE64, family: "serif", weight: "normal", style: "normal" },
-      { file: "Times-Bold.ttf", fallbackFile: "PlayfairDisplay-Bold.ttf", base64: PLAYFAIR_BOLD_BASE64, family: "serif", weight: "bold", style: "normal" },
+    type FontDef = {
+      file: string;
+      fallbackFile: string;
+      base64?: string;
+      family: string;
+      weight: string;
+      style: string;
+    };
+
+    // Tinos is metric-compatible with Times New Roman, so the PNG preview lines up
+    // with the PDF (which uses the standard Times-Roman font).
+    const serifFamilies = ["Times New Roman", "Times-Roman", "Times", "serif"];
+    const serifDefs: FontDef[] = serifFamilies.flatMap((family) => [
+      { file: "Tinos-Regular.ttf", fallbackFile: "Times-Regular.ttf", base64: PLAYFAIR_REGULAR_BASE64, family, weight: "normal", style: "normal" },
+      { file: "Tinos-Bold.ttf", fallbackFile: "Times-Bold.ttf", base64: PLAYFAIR_BOLD_BASE64, family, weight: "bold", style: "normal" },
+      { file: "Tinos-Italic.ttf", fallbackFile: "Tinos-Regular.ttf", family, weight: "normal", style: "italic" },
+      { file: "Tinos-Italic.ttf", fallbackFile: "Tinos-Bold.ttf", family, weight: "bold", style: "italic" },
+    ]);
+
+    const fontDefs: FontDef[] = [
+      ...serifDefs,
+      { file: "PlayfairDisplay-Regular.ttf", fallbackFile: "Times-Regular.ttf", base64: PLAYFAIR_REGULAR_BASE64, family: "Playfair Display", weight: "normal", style: "normal" },
+      { file: "PlayfairDisplay-Bold.ttf", fallbackFile: "Times-Bold.ttf", base64: PLAYFAIR_BOLD_BASE64, family: "Playfair Display", weight: "bold", style: "normal" },
+      { file: "OpenSans-Regular.ttf", fallbackFile: "OpenSans-Regular.ttf", family: "Open Sans", weight: "normal", style: "normal" },
+      { file: "OpenSans-Bold.ttf", fallbackFile: "OpenSans-Regular.ttf", family: "Open Sans", weight: "bold", style: "normal" },
+      { file: "OpenSans-Italic.ttf", fallbackFile: "OpenSans-Regular.ttf", family: "Open Sans", weight: "normal", style: "italic" },
+      { file: "OpenSans-BoldItalic.ttf", fallbackFile: "OpenSans-Bold.ttf", family: "Open Sans", weight: "bold", style: "italic" },
     ];
 
     for (const f of fontDefs) {

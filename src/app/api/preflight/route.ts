@@ -1,51 +1,24 @@
 import { NextResponse } from "next/server";
+import { PDFDocument } from "pdf-lib";
 import { dbConnect } from "@/lib/mongodb";
 import { CertificateSetup, Template, User } from "@/models";
-import { calculateSmartFit } from "@/services/certificate-engine/smart-fit";
-import { formatCertificateDate, formatStudentNameWithSalutation } from "@/services/certificate-engine";
-import { registerBundledFonts } from "@/services/certificate-engine/fonts";
+import {
+  embedStandardFonts,
+  formatStudentNameWithSalutation,
+  layoutTextElement,
+  normalizeEngineData,
+} from "@/services/certificate-engine";
+import { normalizeRecipientData } from "@/lib/recipient-data";
+import { extractVariableKeys } from "@/lib/rich-text";
 import { CertificateElement } from "@/types/template";
 import { verifyAuthToken } from "@/lib/auth";
 
-export function normalizeRecipientData(raw: Record<string, unknown>): Record<string, unknown> {
-  const norm: Record<string, unknown> = { ...raw };
-  for (const [k, v] of Object.entries(raw)) {
-    const cleanKey = k.toLowerCase().replace(/[\s\.\-]+/g, "_").trim();
-    if (cleanKey.includes("date")) {
-      norm[cleanKey] = formatCertificateDate(v);
-    } else {
-      norm[cleanKey] = v;
-    }
+type RowStatus = "ready" | "wrapped" | "font_reduced" | "overflow_error";
 
-    // Comprehensive aliases for real Excel sheets
-    if (["student_name", "name", "student", "candidate_name", "candidate"].includes(cleanKey)) {
-      norm["student_name"] = formatStudentNameWithSalutation(v);
-    }
-    if (["college_name", "college", "institution", "institute", "college_institution"].includes(cleanKey)) {
-      norm["college_name"] = v;
-    }
-    if (["reg_no", "regno", "registration_no", "registration_number", "roll_no", "usn", "prn"].includes(cleanKey)) {
-      norm["reg_no"] = v;
-    }
-    if (["start_date", "from_date", "start", "joining_date", "from"].includes(cleanKey)) {
-      norm["start_date"] = formatCertificateDate(v);
-    }
-    if (["end_date", "to_date", "end", "completion_date", "to"].includes(cleanKey)) {
-      norm["end_date"] = formatCertificateDate(v);
-    }
-    if (["domain", "project_domain", "project", "internship_domain", "topic"].includes(cleanKey)) {
-      norm["domain"] = v;
-    }
-    if (["dept", "department", "branch", "stream"].includes(cleanKey)) {
-      norm["dept"] = v;
-    }
-  }
-  return norm;
-}
+const STATUS_RANK: Record<RowStatus, number> = { ready: 0, wrapped: 1, font_reduced: 2, overflow_error: 3 };
 
 export async function POST(req: Request) {
   try {
-    registerBundledFonts();
     await dbConnect();
     const auth = verifyAuthToken(req);
     if (!auth) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -78,63 +51,70 @@ export async function POST(req: Request) {
     }
     if (!template) return NextResponse.json({ error: "Template not found" }, { status: 404 });
 
-    const elements = template.elements as CertificateElement[];
-    let readyCount = 0;
-    let wrappedCount = 0;
-    let fontReducedCount = 0;
-    let errorCount = 0;
+    const elements = ((template.elements || []) as CertificateElement[]).filter(
+      (el) => !el.hidden && (el.type === "text" || el.type === "variable")
+    );
+
+    // Variables the template actually needs, so missing Excel columns are reported per row
+    const requiredKeys = new Set<string>();
+    for (const el of elements) {
+      if (el.type === "variable" && el.variableKey && el.variableKey !== "program_text") requiredKeys.add(el.variableKey);
+      for (const key of extractVariableKeys(el.content || "")) requiredKeys.add(key);
+      if (el.variableKey === "program_text") {
+        for (const key of extractVariableKeys(String(setup.programText || ""))) requiredKeys.add(key);
+      }
+    }
+    requiredKeys.delete("certificate_number");
+    requiredKeys.delete("issue_date");
+
+    // Same fonts and layout rules as the real renderer
+    const measureDoc = await PDFDocument.create();
+    const pdfFonts = await embedStandardFonts(measureDoc);
+
+    const summary = { total: rows.length, ready: 0, wrapped: 0, fontReduced: 0, errors: 0 };
 
     const rowResults = rows.map((rawRow: Record<string, unknown>, index: number) => {
-      let rowStatus: "ready" | "wrapped" | "font_reduced" | "overflow_error" = "ready";
-      const data = normalizeRecipientData(rawRow);
+      let rowStatus: RowStatus = "ready";
+      const data = normalizeRecipientData(rawRow || {});
+      const engineData = normalizeEngineData({ ...data, program_text: setup.programText }, "CERT-0000-000000");
       const elementDiagnostics = [];
 
       for (const el of elements) {
-        if (el.type === "text" || el.type === "variable") {
-          // Skip static decorative labels without variable interpolations
-          if (el.type === "text" && !el.content?.includes("{{") && el.smartFit?.enabled === false) {
-            continue;
-          }
+        const { markup, fit } = layoutTextElement(el, engineData, pdfFonts);
+        const actionTaken: RowStatus = fit.overflow
+          ? "overflow_error"
+          : fit.shrunk
+            ? "font_reduced"
+            : fit.wrapped
+              ? "wrapped"
+              : "ready";
 
-          let rawText = el.content || "";
-          if (el.type === "variable" && el.variableKey) {
-            rawText = String(data[el.variableKey] ?? rawText);
-          }
+        elementDiagnostics.push({
+          id: el.id,
+          variableKey: el.variableKey,
+          text: markup,
+          fit: {
+            finalFontSize: fit.fontSize,
+            lines: fit.lines.map((l) => l.map((f) => f.text).join("")),
+            hasOverflow: fit.overflow,
+            actionTaken: actionTaken === "ready" ? "none" : actionTaken === "overflow_error" ? "error" : actionTaken,
+          },
+        });
 
-          rawText = rawText.replace(/\{\{\s*(\w+)\s*\}\}/g, (_, key) => String(data[key] ?? `{{${key}}}`));
-
-          const isParagraph =
-            el.variableKey === "program_text" ||
-            (el.content && el.content.includes("{{college_name}}")) ||
-            (el.position.height > 35);
-
-          const fit = calculateSmartFit(rawText, {
-            fontSize: el.style?.fontSize || (isParagraph ? 12.5 : 24),
-            fontFamily: el.style?.fontFamily || (isParagraph ? "Times-Roman" : "Open Sans"),
-            fontWeight: el.style?.fontWeight || 400,
-            maxWidth: Math.max(el.position.width, 350),
-            maxLines: isParagraph ? 4 : 1,
-            minFontSize: isParagraph ? 9 : 12,
-            wordWrap: isParagraph,
-          });
-
-          elementDiagnostics.push({
-            id: el.id,
-            variableKey: el.variableKey,
-            text: rawText,
-            fit,
-          });
-
-          if (fit.actionTaken === "error") rowStatus = "overflow_error";
-          else if (fit.actionTaken === "font_reduced" && rowStatus !== "overflow_error") rowStatus = "font_reduced";
-          else if (fit.actionTaken === "wrapped" && rowStatus === "ready") rowStatus = "wrapped";
-        }
+        // Static decoration text cannot change per row: don't flag the row for it
+        const isDynamic = el.type === "variable" || (el.content || "").includes("{{");
+        if (isDynamic && STATUS_RANK[actionTaken] > STATUS_RANK[rowStatus]) rowStatus = actionTaken;
       }
 
-      if (rowStatus === "ready") readyCount++;
-      else if (rowStatus === "wrapped") wrappedCount++;
-      else if (rowStatus === "font_reduced") fontReducedCount++;
-      else if (rowStatus === "overflow_error") errorCount++;
+      const missingFields = [...requiredKeys].filter((key) => {
+        const v = data[key];
+        return v === undefined || v === null || String(v).trim() === "";
+      });
+
+      if (rowStatus === "ready") summary.ready++;
+      else if (rowStatus === "wrapped") summary.wrapped++;
+      else if (rowStatus === "font_reduced") summary.fontReduced++;
+      else summary.errors++;
 
       return {
         rowNumber: index + 1,
@@ -147,21 +127,12 @@ export async function POST(req: Request) {
         endDate: String(data.end_date || ""),
         data,
         status: rowStatus,
+        missingFields,
         diagnostics: elementDiagnostics,
       };
     });
 
-    return NextResponse.json({
-      success: true,
-      summary: {
-        total: rows.length,
-        ready: readyCount,
-        wrapped: wrappedCount,
-        fontReduced: fontReducedCount,
-        errors: errorCount,
-      },
-      rows: rowResults,
-    });
+    return NextResponse.json({ success: true, summary, rows: rowResults });
   } catch (err: unknown) {
     const errorMsg = err instanceof Error ? err.message : "Preflight check failed";
     return NextResponse.json({ error: errorMsg }, { status: 500 });

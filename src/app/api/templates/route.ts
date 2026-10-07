@@ -622,20 +622,9 @@ export async function GET(req: Request) {
         const hasOldBg =
           existing.backgroundUrl?.includes("softmusk-template.png") ||
           existing.backgroundUrl?.includes("media_1788889318565");
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const needsNamePosUpdate = els.some(
-          (e) =>
-            e.id === "el_student_name" &&
-            (Number((e.position as any)?.y) >= 290 || Number((e.position as any)?.height) !== 42)
-        );
-        const nameEl = els.find((e) => e.id === "el_student_name");
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const nameColor = (nameEl?.style as any)?.color;
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        const nameContent = (nameEl as any)?.content;
-        const needsSalutationUpdate = !nameContent?.includes("Mr./ Ms.") || nameColor !== "#03046e";
-
-        if (hasOldLabel || hasOldBg || needsNamePosUpdate || needsSalutationUpdate) {
+        // Only migrate genuinely legacy layouts. User edits (moved/recolored/deleted
+        // elements) must never be overwritten on load.
+        if (hasOldLabel || hasOldBg) {
           await Template.updateOne(
             { _id: existing._id },
             {

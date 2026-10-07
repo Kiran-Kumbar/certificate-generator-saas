@@ -5,29 +5,8 @@ import { generateCertificateEngine, formatCertificateDate, getAppBaseUrl, format
 import { uploadToCloudinary, deleteFromCloudinary, extractCloudinaryPublicId } from "@/services/storage";
 import { verifyAuthToken } from "@/lib/auth";
 import { CertificateElement } from "@/types/template";
+import { normalizeRecipientData } from "@/lib/recipient-data";
 
-function normalizeRecipientData(raw: Record<string, unknown>): Record<string, unknown> {
-  const norm: Record<string, unknown> = { ...raw };
-  for (const [k, v] of Object.entries(raw)) {
-    const cleanKey = k.toLowerCase().replace(/[\s\.\-]+/g, "_").trim();
-    if (cleanKey.includes("date")) {
-      norm[cleanKey] = formatCertificateDate(v);
-    } else {
-      norm[cleanKey] = v;
-    }
-    // Specific aliases
-    if (cleanKey === "student_name" || cleanKey === "name") {
-      norm["student_name"] = formatStudentNameWithSalutation(v);
-    }
-    if (cleanKey === "college_name" || cleanKey === "college") norm["college_name"] = v;
-    if (cleanKey === "reg_no" || cleanKey === "registration_no") norm["reg_no"] = v;
-    if (cleanKey === "start_date" || cleanKey === "from_date") norm["start_date"] = formatCertificateDate(v);
-    if (cleanKey === "end_date" || cleanKey === "to_date") norm["end_date"] = formatCertificateDate(v);
-    if (cleanKey === "domain" || cleanKey === "project_domain") norm["domain"] = v;
-    if (cleanKey === "dept" || cleanKey === "department") norm["dept"] = v;
-  }
-  return norm;
-}
 
 export async function POST(req: Request) {
   try {
@@ -97,16 +76,8 @@ export async function POST(req: Request) {
     // Normalize incoming Excel recipient data
     const normalizedData = normalizeRecipientData(recipientData);
 
-    // 2. Execute Core Engine with normalized element positions
-    const elements = ((template.elements || []) as CertificateElement[]).map((el) => {
-      if (el.id === "el_student_name" && el.position && el.position.y >= 290) {
-        return {
-          ...el,
-          position: { ...el.position, y: 280, height: 42 },
-        };
-      }
-      return el;
-    });
+    // 2. Execute Core Engine exactly as the template was designed in the editor
+    const elements = (template.elements || []) as CertificateElement[];
 
     const renderResult = await generateCertificateEngine({
       backgroundUrl: template.backgroundUrl,
@@ -114,6 +85,8 @@ export async function POST(req: Request) {
       data: {
         ...normalizedData,
         program_text: setup.programText,
+        certificate_number: certificateNumber,
+        issue_date: normalizedData.issue_date || formatCertificateDate(new Date().toISOString().slice(0, 10)),
       },
       certificateNumber,
       width: template.width,
@@ -199,6 +172,7 @@ export async function GET(req: Request) {
 
     const certificates = await Certificate.find({ institutionId })
       .populate("setupId")
+      .populate("batchId", "name createdAt total")
       .sort({ createdAt: -1 });
 
     return NextResponse.json({ success: true, certificates });

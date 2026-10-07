@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo } from "react";
 import {
   Award,
   FileText,
@@ -36,71 +36,16 @@ import { EmptyState } from "@/components/ui/empty-state";
 import { DataToolbar } from "@/components/ui/data-toolbar";
 
 import { CertificateElement } from "@/types/template";
+import { formatStudentNameWithSalutation } from "@/lib/recipient-data";
+import { elementBaseStyle, resolveElementMarkup } from "@/lib/element-markup";
+import { buildExportPaths, certificateCollege, ExportGroupBy, safeFileSegment } from "@/lib/export-naming";
+import { RichTextView } from "@/components/editor/RichTextView";
 
 interface SetupVariable {
   key: string;
   label: string;
   type?: string;
   required?: boolean;
-}
-
-function formatStudentNameWithSalutation(name: unknown): string {
-  if (!name) return "";
-  let str = String(name).trim();
-  if (!str) return "";
-
-  // Normalize any variation of Mr./ Ms. or Mr./Ms. or Mr / Ms
-  if (/^mr\.?\s*\/\s*ms\.?\s+/i.test(str)) {
-    return str.replace(/^mr\.?\s*\/\s*ms\.?\s+/i, "Mr./ Ms. ");
-  }
-
-  // If starts with single prefix like Mr., Ms., Mrs., or Miss, replace with Mr./ Ms.
-  if (/^(mr\.?|ms\.?|mrs\.?|miss)\s+/i.test(str)) {
-    str = str.replace(/^(mr\.?|ms\.?|mrs\.?|miss)\s+/i, "");
-  }
-
-  return `Mr./ Ms. ${str}`;
-}
-
-function renderRichPreviewText(content: string, isStudentName: boolean) {
-  if (isStudentName) {
-    return <span style={{ color: "#03046e", fontWeight: 700 }}>{content}</span>;
-  }
-  // Split by <blue>...</blue>, <b>...</b>, <gold>...</gold>, and newlines
-  const parts = content.split(/(<blue>[\s\S]*?<\/blue>|<b>[\s\S]*?<\/b>|<gold>[\s\S]*?<\/gold>|\n)/g);
-  return (
-    <>
-      {parts.map((part, idx) => {
-        if (!part) return null;
-        if (part === "\n") return <br key={idx} />;
-        if (part.startsWith("<blue>") && part.endsWith("</blue>")) {
-          const inner = part.slice(6, -7);
-          return (
-            <span key={idx} style={{ color: "#03046e", fontWeight: 700 }}>
-              {inner}
-            </span>
-          );
-        }
-        if (part.startsWith("<gold>") && part.endsWith("</gold>")) {
-          const inner = part.slice(6, -7);
-          return (
-            <span key={idx} style={{ color: "#c59b27", fontWeight: 700 }}>
-              {inner}
-            </span>
-          );
-        }
-        if (part.startsWith("<b>") && part.endsWith("</b>")) {
-          const inner = part.slice(3, -4);
-          return (
-            <strong key={idx} className="font-bold text-slate-900">
-              {inner}
-            </strong>
-          );
-        }
-        return <span key={idx}>{part}</span>;
-      })}
-    </>
-  );
 }
 
 interface Setup {
@@ -131,6 +76,56 @@ interface CertificateItem {
   recipientData?: Record<string, unknown>;
   lastEmailedTo?: string;
   lastEmailedAt?: string;
+  createdAt?: string;
+  batchId?: { _id: string; name?: string; createdAt?: string } | string | null;
+  setupId?: { _id: string; name?: string } | string | null;
+}
+
+interface BatchItem {
+  _id: string;
+  name: string;
+  total?: number;
+  certificateCount?: number;
+  createdAt?: string;
+}
+
+type SortMode = "newest" | "oldest" | "name" | "college" | "number";
+
+const SINGLE_ISSUED = "__single__";
+
+function certBatchId(cert: CertificateItem): string {
+  if (!cert.batchId) return "";
+  return typeof cert.batchId === "string" ? cert.batchId : cert.batchId._id;
+}
+
+function certBatchName(cert: CertificateItem, batches: BatchItem[]): string {
+  if (!cert.batchId) return "";
+  if (typeof cert.batchId !== "string" && cert.batchId.name) return cert.batchId.name;
+  const id = certBatchId(cert);
+  return batches.find((b) => b._id === id)?.name || "Excel Batch";
+}
+
+function certSetupName(cert: CertificateItem): string {
+  return cert.setupId && typeof cert.setupId !== "string" ? cert.setupId.name || "" : "";
+}
+
+/** Local YYYY-MM-DD for comparing against <input type="date"> values */
+function localDay(value?: string): string {
+  if (!value) return "";
+  const d = new Date(value);
+  if (isNaN(d.getTime())) return "";
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+function triggerDownload(blob: Blob, fileName: string) {
+  const url = window.URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = fileName;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => window.URL.revokeObjectURL(url), 60_000);
 }
 
 interface PreflightSummary {
@@ -152,6 +147,7 @@ interface PreflightRow {
   endDate?: string;
   data: Record<string, unknown>;
   status: "ready" | "wrapped" | "font_reduced" | "overflow_error";
+  missingFields?: string[];
 }
 
 export default function CertificatesPage() {
@@ -163,11 +159,20 @@ export default function CertificatesPage() {
 
   // Search & Filter State
   const [searchQuery, setSearchQuery] = useState("");
-  const [statusFilter, setStatusFilter] = useState<"all" | "active" | "revoked">("all");
+  const [statusFilter, setStatusFilter] = useState<"all" | "issued" | "revoked">("all");
+  const [batchFilter, setBatchFilter] = useState("all");
+  const [collegeFilter, setCollegeFilter] = useState("all");
+  const [dateFrom, setDateFrom] = useState("");
+  const [dateTo, setDateTo] = useState("");
+  const [sortMode, setSortMode] = useState<SortMode>("newest");
+  const [batches, setBatches] = useState<BatchItem[]>([]);
 
   // Selection & Export State
   const [selectedCertIds, setSelectedCertIds] = useState<string[]>([]);
   const [exporting, setExporting] = useState(false);
+  const [exportGroupBy, setExportGroupBy] = useState<ExportGroupBy>("none");
+  const [exportProgress, setExportProgress] = useState<{ done: number; total: number } | null>(null);
+  const [excelFileName, setExcelFileName] = useState("");
   const [deletingBulk, setDeletingBulk] = useState(false);
 
   // Dynamic Single Entry Form State
@@ -227,11 +232,17 @@ export default function CertificatesPage() {
   const fetchData = async () => {
     setLoadingData(true);
     try {
-      const [certsRes, setupsRes] = await Promise.all([fetch("/api/certificates"), fetch("/api/setups")]);
+      const [certsRes, setupsRes, batchesRes] = await Promise.all([
+        fetch("/api/certificates", { cache: "no-store" }),
+        fetch("/api/setups", { cache: "no-store" }),
+        fetch("/api/batches", { cache: "no-store" }).catch(() => null),
+      ]);
       const certsData = await certsRes.json();
       const setupsData = await setupsRes.json();
+      const batchesData = batchesRes && batchesRes.ok ? await batchesRes.json().catch(() => ({})) : {};
 
       if (certsData.certificates) setCertificates(certsData.certificates);
+      if (Array.isArray(batchesData.batches)) setBatches(batchesData.batches);
       if (setupsData.setups) {
         setSetups(setupsData.setups);
         if (setupsData.setups.length > 0 && !selectedSetupId) {
@@ -455,38 +466,72 @@ export default function CertificatesPage() {
   };
 
   const handleExcelFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
+    const input = e.target;
+    const file = input.files?.[0];
+    // Reset so selecting the same file again (after fixing it) still triggers onChange
+    input.value = "";
     if (!file) return;
 
     setBulkErrorMessage(null);
     setPreflightError(null);
+    setPreflightSummary(null);
+    setPreflightRows([]);
+    setBulkProgress(0);
 
     const reader = new FileReader();
+    reader.onerror = () => setPreflightError("Could not read the selected file. Please try again.");
     reader.onload = async (evt) => {
       try {
-        const bstr = evt.target?.result;
-        const wb = XLSX.read(bstr, { type: "binary" });
-        const wsname = wb.SheetNames[0];
-        const ws = wb.Sheets[wsname];
-        const data = XLSX.utils.sheet_to_json(ws) as Record<string, unknown>[];
-        
+        const buffer = evt.target?.result as ArrayBuffer;
+        const wb = XLSX.read(new Uint8Array(buffer), { type: "array", cellDates: false });
+        // First sheet that actually has data rows
+        let data: Record<string, unknown>[] = [];
+        for (const sheetName of wb.SheetNames) {
+          const rows = XLSX.utils.sheet_to_json<Record<string, unknown>>(wb.Sheets[sheetName], {
+            defval: "",
+            raw: true,
+          });
+          if (rows.length > 0) {
+            data = rows;
+            break;
+          }
+        }
+
+        // Trim header names and drop rows that are completely blank
+        data = data
+          .map((row) => {
+            const clean: Record<string, unknown> = {};
+            for (const [key, value] of Object.entries(row)) {
+              const header = String(key).trim();
+              if (!header || /^__EMPTY/.test(header)) continue;
+              clean[header] = typeof value === "string" ? value.trim() : value;
+            }
+            return clean;
+          })
+          .filter((row) => Object.values(row).some((v) => v !== "" && v !== null && v !== undefined));
+
         if (data.length === 0) {
+          setExcelRows([]);
           setPreflightError("Spreadsheet contains 0 data rows. Please check file contents.");
           return;
         }
 
         setExcelRows(data);
+        setExcelFileName(file.name.replace(/\.(xlsx|xls|csv)$/i, ""));
         setFailedRows([]);
         setBatchId(null);
+        info(`${data.length} row(s) loaded from ${file.name}`, "Spreadsheet Loaded");
 
-        if (selectedSetupId && data.length > 0) {
+        if (selectedSetupId) {
           runPreflightCheck(selectedSetupId, data);
+        } else {
+          setPreflightError("Select a Program Setup to run the preflight check.");
         }
       } catch (err) {
         setPreflightError(err instanceof Error ? err.message : "Error reading spreadsheet file");
       }
     };
-    reader.readAsBinaryString(file);
+    reader.readAsArrayBuffer(file);
   };
 
   const runPreflightCheck = async (setupId: string, rows: Record<string, unknown>[]) => {
@@ -528,7 +573,13 @@ export default function CertificatesPage() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             setupId: selectedSetupId,
-            name: `Batch Execution ${new Date().toLocaleTimeString()}`,
+            name: `${excelFileName || "Excel Upload"} — ${new Date().toLocaleString("en-IN", {
+              day: "2-digit",
+              month: "short",
+              year: "numeric",
+              hour: "2-digit",
+              minute: "2-digit",
+            })}`,
             total: excelRows.length,
           }),
         });
@@ -579,9 +630,22 @@ export default function CertificatesPage() {
 
     setFailedRows(failedList);
     setBulkGenerating(false);
+
+    if (currentBatchId) {
+      await fetch("/api/batches", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ batchId: currentBatchId, failed: failedList.length }),
+      }).catch(() => null);
+    }
+
     await fetchData();
     if (failedList.length === 0) {
       success(`All ${rowsToProcess.length} certificates generated successfully!`, "Bulk Generation Complete");
+      if (currentBatchId) {
+        setBatchFilter(currentBatchId);
+        setSelectedCertIds([]);
+      }
       setActiveTab("library");
     } else {
       error(`Bulk generation finished with ${failedList.length} failed row(s)`, "Generation Notice");
@@ -736,69 +800,299 @@ export default function CertificatesPage() {
     }
     setPreflightRows(updatedPreflight);
     setEditPreflightIndex(null);
+    if (selectedSetupId) runPreflightCheck(selectedSetupId, updatedExcel);
     success(`Row #${editPreflightIndex + 1} updated!`, "Row Updated");
   };
 
-  const handleExport = async (mode: "zip" | "combined_pdf") => {
-    if (selectedCertIds.length === 0) return;
-    setExporting(true);
-
-    try {
-      const res = await fetch("/api/exports", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ certificateIds: selectedCertIds, mode }),
-      });
-
-      if (res.ok) {
-        const blob = await res.blob();
-        const url = window.URL.createObjectURL(blob);
-        const a = document.createElement("a");
-        a.href = url;
-        a.download = mode === "zip" ? "Certificates_Bundle.zip" : "Combined_Certificates.pdf";
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        success(`${mode === "zip" ? "ZIP Archive" : "Combined PDF"} downloaded successfully!`, "Export Complete");
-      } else {
-        const errData = await res.json().catch(() => ({}));
-        error(errData.error || "Failed to export certificates", "Export Failed");
-      }
-    } catch (e) {
-      console.error("Export error:", e);
-      error("Network error during bundle export", "Export Error");
-    } finally {
-      setExporting(false);
+  const missingFieldCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const row of preflightRows) {
+      for (const field of row.missingFields || []) counts.set(field, (counts.get(field) || 0) + 1);
     }
+    return [...counts.entries()];
+  }, [preflightRows]);
+
+  // Sample data for the live preview, normalised the same way the server does
+  const previewData = useMemo(() => {
+    const data: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(dynamicFormData)) {
+      if (value === undefined || value === null || String(value).trim() === "") continue;
+      data[key] = key.includes("date") ? formatCertificateDate(value) : value;
+    }
+    data.program_text = activeSetup?.programText || "";
+    data.certificate_number = data.certificate_number || "CERT-2026-000001";
+    data.issue_date = data.issue_date || formatCertificateDate(new Date().toISOString().slice(0, 10));
+    return data;
+  }, [dynamicFormData, activeSetup]);
+
+  // ---------------------------------------------------------------------------
+  // Library filters, sorting & selection
+  // ---------------------------------------------------------------------------
+
+  const batchOptions = useMemo(() => {
+    const map = new Map<string, { id: string; name: string; count: number; createdAt: string }>();
+    for (const cert of certificates) {
+      const id = certBatchId(cert);
+      if (!id) continue;
+      const entry = map.get(id);
+      if (entry) {
+        entry.count++;
+      } else {
+        const meta = batches.find((b) => b._id === id);
+        map.set(id, {
+          id,
+          name: certBatchName(cert, batches),
+          count: 1,
+          createdAt: meta?.createdAt || (typeof cert.batchId === "object" && cert.batchId?.createdAt) || cert.issuedAt || "",
+        });
+      }
+    }
+    return [...map.values()].sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+  }, [certificates, batches]);
+
+  const singleIssuedCount = useMemo(() => certificates.filter((c) => !certBatchId(c)).length, [certificates]);
+
+  const collegeOptions = useMemo(() => {
+    const map = new Map<string, { name: string; count: number }>();
+    for (const cert of certificates) {
+      const college = certificateCollege(cert);
+      if (!college) continue;
+      const key = college.toLowerCase();
+      const entry = map.get(key);
+      if (entry) entry.count++;
+      else map.set(key, { name: college, count: 1 });
+    }
+    return [...map.values()].sort((a, b) => a.name.localeCompare(b.name));
+  }, [certificates]);
+
+  const filteredCertificates = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const list = certificates.filter((cert) => {
+      if (q) {
+        const haystack = [
+          cert.studentName,
+          cert.certificateNumber,
+          certBatchName(cert, batches),
+          ...Object.values(cert.recipientData || {}).map((v) => (typeof v === "string" || typeof v === "number" ? String(v) : "")),
+        ]
+          .join(" ")
+          .toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
+      if (statusFilter === "revoked" && cert.status !== "revoked") return false;
+      if (statusFilter === "issued" && cert.status === "revoked") return false;
+      if (batchFilter !== "all") {
+        const id = certBatchId(cert);
+        if (batchFilter === SINGLE_ISSUED ? !!id : id !== batchFilter) return false;
+      }
+      if (collegeFilter !== "all" && certificateCollege(cert).toLowerCase() !== collegeFilter) return false;
+      if (dateFrom || dateTo) {
+        const day = localDay(cert.issuedAt || cert.createdAt);
+        if (!day) return false;
+        if (dateFrom && day < dateFrom) return false;
+        if (dateTo && day > dateTo) return false;
+      }
+      return true;
+    });
+
+    const time = (c: CertificateItem) => new Date(c.issuedAt || c.createdAt || 0).getTime() || 0;
+    const plainName = (c: CertificateItem) => String(c.studentName || "").replace(/^Mr\.\/\s*Ms\.\s*/i, "");
+    const byNumber = (a: CertificateItem, b: CertificateItem) =>
+      String(a.certificateNumber).localeCompare(String(b.certificateNumber), undefined, { numeric: true });
+
+    return list.sort((a, b) => {
+      switch (sortMode) {
+        case "oldest":
+          return time(a) - time(b) || byNumber(a, b);
+        case "name":
+          return plainName(a).localeCompare(plainName(b)) || byNumber(a, b);
+        case "college":
+          return (
+            (certificateCollege(a) || "￿").localeCompare(certificateCollege(b) || "￿") ||
+            plainName(a).localeCompare(plainName(b))
+          );
+        case "number":
+          return byNumber(a, b);
+        default:
+          return time(b) - time(a) || byNumber(b, a);
+      }
+    });
+  }, [certificates, batches, searchQuery, statusFilter, batchFilter, collegeFilter, dateFrom, dateTo, sortMode]);
+
+  const filtersActive =
+    !!searchQuery.trim() ||
+    statusFilter !== "all" ||
+    batchFilter !== "all" ||
+    collegeFilter !== "all" ||
+    !!dateFrom ||
+    !!dateTo;
+
+  const resetFilters = () => {
+    setSearchQuery("");
+    setStatusFilter("all");
+    setBatchFilter("all");
+    setCollegeFilter("all");
+    setDateFrom("");
+    setDateTo("");
+    setSelectedCertIds([]);
   };
 
-  const filteredCertificates = certificates.filter((cert) => {
-    const q = searchQuery.trim().toLowerCase();
-    const matchesSearch =
-      !q ||
-      cert.studentName?.toLowerCase().includes(q) ||
-      cert.certificateNumber?.toLowerCase().includes(q) ||
-      Object.values(cert.recipientData || {}).some(
-        (val) => typeof val === "string" && val.toLowerCase().includes(q)
-      );
-    const matchesStatus =
-      statusFilter === "all" || cert.status === statusFilter;
-    return matchesSearch && matchesStatus;
-  });
+  /** Changing a filter clears the selection so hidden rows can never be exported by accident */
+  const applyFilter = <T,>(setter: (value: T) => void) => (value: T) => {
+    setter(value);
+    setSelectedCertIds([]);
+  };
+
+  // Selected rows, in the order shown in the table
+  const selectedCertificates = useMemo(() => {
+    const selected = new Set(selectedCertIds);
+    return filteredCertificates.filter((c) => selected.has(c._id));
+  }, [filteredCertificates, selectedCertIds]);
+
+  const allFilteredSelected =
+    filteredCertificates.length > 0 && selectedCertificates.length === filteredCertificates.length;
 
   const toggleSelectAll = () => {
-    if (selectedCertIds.length === filteredCertificates.length && filteredCertificates.length > 0) {
-      setSelectedCertIds([]);
-    } else {
-      setSelectedCertIds(filteredCertificates.map((c) => c._id));
-    }
+    if (allFilteredSelected) setSelectedCertIds([]);
+    else setSelectedCertIds(filteredCertificates.map((c) => c._id));
   };
 
   const toggleSelectCert = (id: string) => {
-    if (selectedCertIds.includes(id)) {
-      setSelectedCertIds(selectedCertIds.filter((item) => item !== id));
-    } else {
-      setSelectedCertIds([...selectedCertIds, id]);
+    setSelectedCertIds((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]));
+  };
+
+  // ---------------------------------------------------------------------------
+  // Export (built in the browser: no serverless response-size limit)
+  // ---------------------------------------------------------------------------
+
+  const exportBaseName = () => {
+    const parts: string[] = [];
+    if (batchFilter === SINGLE_ISSUED) parts.push("Single Issued");
+    else if (batchFilter !== "all") parts.push(batchOptions.find((b) => b.id === batchFilter)?.name || "Batch");
+    if (collegeFilter !== "all") parts.push(collegeOptions.find((c) => c.name.toLowerCase() === collegeFilter)?.name || "College");
+    if (dateFrom || dateTo) parts.push(`${dateFrom || "start"} to ${dateTo || "today"}`);
+    if (parts.length === 0) parts.push("Certificates");
+    return safeFileSegment(parts.join(" - "), "Certificates", 120);
+  };
+
+  const fetchCertificatePdf = async (cert: CertificateItem): Promise<Uint8Array> => {
+    let lastError = "";
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const res = await fetch(`/api/certificates/${cert._id}/pdf`, { cache: "no-store" });
+        if (res.ok) {
+          const bytes = new Uint8Array(await res.arrayBuffer());
+          if (bytes.length > 0) return bytes;
+          lastError = "empty file";
+        } else {
+          lastError = `HTTP ${res.status}`;
+          if (res.status === 404) break;
+        }
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : "network error";
+      }
+      await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+    }
+    throw new Error(`${cert.certificateNumber} (${cert.studentName}): ${lastError}`);
+  };
+
+  /** Download PDFs with limited parallelism, keeping the original order */
+  const downloadPdfs = async (certs: CertificateItem[]) => {
+    const results: (Uint8Array | null)[] = new Array(certs.length).fill(null);
+    const failures: string[] = [];
+    let next = 0;
+    let done = 0;
+    setExportProgress({ done: 0, total: certs.length });
+
+    const worker = async () => {
+      while (next < certs.length) {
+        const index = next++;
+        try {
+          results[index] = await fetchCertificatePdf(certs[index]);
+        } catch (err) {
+          failures.push(err instanceof Error ? err.message : String(err));
+        }
+        done++;
+        setExportProgress({ done, total: certs.length });
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(5, certs.length) }, worker));
+    return { results, failures };
+  };
+
+  const handleExport = async (mode: "zip" | "combined_pdf", scope: "selected" | "filtered" = "selected") => {
+    const certs = scope === "selected" ? selectedCertificates : filteredCertificates;
+    if (certs.length === 0 || exporting) return;
+    setExporting(true);
+
+    try {
+      const { results, failures } = await downloadPdfs(certs);
+      const okCount = results.filter(Boolean).length;
+      if (okCount === 0) {
+        error(failures[0] || "No certificate PDFs could be downloaded", "Export Failed");
+        return;
+      }
+
+      const stamp = localDay(new Date().toISOString());
+      const baseName = exportBaseName();
+
+      if (mode === "zip") {
+        const { zipSync } = await import("fflate");
+        const paths = buildExportPaths(
+          certs.map((c) => ({
+            _id: c._id,
+            certificateNumber: c.certificateNumber,
+            studentName: c.studentName,
+            issuedAt: c.issuedAt,
+            createdAt: c.createdAt,
+            recipientData: c.recipientData,
+            batchName: certBatchName(c, batches) || undefined,
+          })),
+          exportGroupBy
+        );
+        const files: Record<string, Uint8Array> = {};
+        results.forEach((bytes, i) => {
+          if (bytes) files[paths[i]] = bytes;
+        });
+        if (failures.length > 0) {
+          files["_export_errors.txt"] = new TextEncoder().encode(
+            `These certificates could not be downloaded:\r\n\r\n${failures.join("\r\n")}\r\n`
+          );
+        }
+        // PDFs are already compressed: store them (level 0) for a fast build
+        const zipped = zipSync(files, { level: 0 });
+        triggerDownload(new Blob([zipped as Uint8Array<ArrayBuffer>], { type: "application/zip" }), `${baseName}_${stamp}.zip`);
+      } else {
+        const { PDFDocument } = await import("pdf-lib");
+        const merged = await PDFDocument.create();
+        for (const bytes of results) {
+          if (!bytes) continue;
+          try {
+            const src = await PDFDocument.load(bytes, { ignoreEncryption: true });
+            const pages = await merged.copyPages(src, src.getPageIndices());
+            pages.forEach((page) => merged.addPage(page));
+          } catch (err) {
+            failures.push(err instanceof Error ? err.message : "Unreadable PDF");
+          }
+        }
+        const out = await merged.save();
+        triggerDownload(new Blob([out as Uint8Array<ArrayBuffer>], { type: "application/pdf" }), `${baseName}_${stamp}.pdf`);
+      }
+
+      if (failures.length > 0) {
+        error(
+          `${okCount} exported, ${failures.length} failed. ${mode === "zip" ? "See _export_errors.txt inside the ZIP." : failures[0]}`,
+          "Export Finished With Errors"
+        );
+      } else {
+        success(`${okCount} certificate(s) exported as ${mode === "zip" ? "ZIP archive" : "combined PDF"}.`, "Export Complete");
+      }
+    } catch (e) {
+      console.error("Export error:", e);
+      error(e instanceof Error ? e.message : "Export failed", "Export Error");
+    } finally {
+      setExporting(false);
+      setExportProgress(null);
     }
   };
 
@@ -862,55 +1156,155 @@ export default function CertificatesPage() {
             </div>
           </div>
 
-          {/* Daily_CRM DataToolbar */}
+          {/* Filters: search, Excel batch, college, status, date range, sort */}
           <DataToolbar
             search={
-              <div className="relative w-full sm:w-72">
+              <div className="relative w-full sm:w-64">
                 <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
                 <input
                   type="text"
                   value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search student, cert no, college..."
+                  onChange={(e) => applyFilter(setSearchQuery)(e.target.value)}
+                  placeholder="Search student, cert no, college, reg no..."
                   className="w-full bg-white border border-slate-300 text-slate-900 pl-9 pr-3 py-2 text-xs rounded-lg focus:outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100 placeholder:text-slate-400"
                 />
               </div>
             }
             filters={
-              <div className="flex items-center gap-2">
-                <div className="relative">
-                  <select
-                    value={statusFilter}
-                    onChange={(e) => setStatusFilter(e.target.value as "all" | "active" | "revoked")}
-                    className="bg-white border border-slate-300 text-slate-700 px-3 py-2 text-xs rounded-lg focus:outline-none focus:border-sky-500 cursor-pointer"
-                  >
-                    <option value="all">All Statuses ({certificates.length})</option>
-                    <option value="active">Active / Issued</option>
-                    <option value="revoked">Revoked</option>
-                  </select>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={batchFilter}
+                  onChange={(e) => applyFilter(setBatchFilter)(e.target.value)}
+                  title="Filter by Excel upload"
+                  className="max-w-[220px] bg-white border border-slate-300 text-slate-700 px-3 py-2 text-xs rounded-lg focus:outline-none focus:border-sky-500 cursor-pointer"
+                >
+                  <option value="all">All Excel Uploads</option>
+                  {batchOptions.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name} ({b.count})
+                    </option>
+                  ))}
+                  {singleIssuedCount > 0 && <option value={SINGLE_ISSUED}>Single Entry ({singleIssuedCount})</option>}
+                </select>
+                <select
+                  value={collegeFilter}
+                  onChange={(e) => applyFilter(setCollegeFilter)(e.target.value)}
+                  title="Filter by school / college"
+                  className="max-w-[220px] bg-white border border-slate-300 text-slate-700 px-3 py-2 text-xs rounded-lg focus:outline-none focus:border-sky-500 cursor-pointer"
+                >
+                  <option value="all">All Schools / Colleges</option>
+                  {collegeOptions.map((c) => (
+                    <option key={c.name.toLowerCase()} value={c.name.toLowerCase()}>
+                      {c.name} ({c.count})
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={statusFilter}
+                  onChange={(e) => applyFilter(setStatusFilter)(e.target.value as "all" | "issued" | "revoked")}
+                  className="bg-white border border-slate-300 text-slate-700 px-3 py-2 text-xs rounded-lg focus:outline-none focus:border-sky-500 cursor-pointer"
+                >
+                  <option value="all">All Statuses</option>
+                  <option value="issued">Active / Issued</option>
+                  <option value="revoked">Revoked</option>
+                </select>
+                <div className="flex items-center gap-1 bg-white border border-slate-300 rounded-lg px-2 py-1">
+                  <span className="text-[10px] font-semibold uppercase text-slate-400">From</span>
+                  <input
+                    type="date"
+                    value={dateFrom}
+                    max={dateTo || undefined}
+                    onChange={(e) => applyFilter(setDateFrom)(e.target.value)}
+                    className="text-xs text-slate-700 bg-transparent focus:outline-none cursor-pointer"
+                  />
+                  <span className="text-[10px] font-semibold uppercase text-slate-400 ml-1">To</span>
+                  <input
+                    type="date"
+                    value={dateTo}
+                    min={dateFrom || undefined}
+                    onChange={(e) => applyFilter(setDateTo)(e.target.value)}
+                    className="text-xs text-slate-700 bg-transparent focus:outline-none cursor-pointer"
+                  />
                 </div>
+                <select
+                  value={sortMode}
+                  onChange={(e) => setSortMode(e.target.value as SortMode)}
+                  title="Sort"
+                  className="bg-white border border-slate-300 text-slate-700 px-3 py-2 text-xs rounded-lg focus:outline-none focus:border-sky-500 cursor-pointer"
+                >
+                  <option value="newest">Sort: Newest first</option>
+                  <option value="oldest">Sort: Oldest first</option>
+                  <option value="name">Sort: Student name A-Z</option>
+                  <option value="college">Sort: College A-Z</option>
+                  <option value="number">Sort: Certificate no.</option>
+                </select>
+                {filtersActive && (
+                  <button
+                    onClick={resetFilters}
+                    className="text-xs font-medium text-slate-500 hover:text-rose-600 px-2 py-2 inline-flex items-center gap-1 cursor-pointer"
+                  >
+                    <X size={12} /> Clear filters
+                  </button>
+                )}
               </div>
             }
-            actions={
-              selectedCertIds.length > 0 ? (
-                <div className="flex items-center gap-2 bg-slate-50 border border-slate-200 p-1 rounded-lg">
-                  <span className="text-xs font-semibold text-sky-700 px-2">
-                    {selectedCertIds.length} Selected
-                  </span>
-                  <button
-                    onClick={() => handleExport("zip")}
-                    disabled={exporting || deletingBulk}
-                    className="bg-sky-600 hover:bg-sky-500 text-white px-3 py-1.5 rounded-md text-xs font-semibold transition-all flex items-center gap-1.5 shadow-xs disabled:opacity-50 cursor-pointer"
+          />
+
+          {/* Selection & export bar */}
+          {!loadingData && certificates.length > 0 && (
+            <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-slate-50 border border-slate-200 rounded-lg px-3 py-2">
+              <div className="text-xs text-slate-600">
+                Showing <span className="font-semibold text-slate-900">{filteredCertificates.length}</span> of{" "}
+                {certificates.length}
+                {selectedCertificates.length > 0 && (
+                  <>
+                    {" · "}
+                    <span className="font-semibold text-sky-700">{selectedCertificates.length} selected</span>
+                    <button
+                      onClick={() => setSelectedCertIds([])}
+                      className="ml-2 text-slate-500 hover:text-slate-800 underline cursor-pointer"
+                    >
+                      clear
+                    </button>
+                  </>
+                )}
+                {selectedCertificates.length === 0 && filteredCertificates.length > 0 && (
+                  <span className="text-slate-400"> · tick rows to export a selection, or export everything shown</span>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <label className="flex items-center gap-1.5 text-xs text-slate-600">
+                  <span className="font-medium">ZIP folders:</span>
+                  <select
+                    value={exportGroupBy}
+                    onChange={(e) => setExportGroupBy(e.target.value as ExportGroupBy)}
+                    className="bg-white border border-slate-300 text-slate-700 px-2 py-1.5 text-xs rounded-md focus:outline-none focus:border-sky-500 cursor-pointer"
                   >
-                    <Archive size={13} /> {exporting ? "Archiving..." : "ZIP Export"}
-                  </button>
-                  <button
-                    onClick={() => handleExport("combined_pdf")}
-                    disabled={exporting || deletingBulk}
-                    className="bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 px-3 py-1.5 rounded-md text-xs font-semibold transition-all flex items-center gap-1.5 shadow-xs disabled:opacity-50 cursor-pointer"
-                  >
-                    <Download size={13} /> {exporting ? "Building..." : "Combined PDF"}
-                  </button>
+                    <option value="none">No folders</option>
+                    <option value="batch">By Excel upload</option>
+                    <option value="college">By school / college</option>
+                    <option value="date">By issue date</option>
+                  </select>
+                </label>
+                <button
+                  onClick={() => handleExport("zip", selectedCertificates.length > 0 ? "selected" : "filtered")}
+                  disabled={exporting || deletingBulk || filteredCertificates.length === 0}
+                  className="bg-sky-600 hover:bg-sky-500 text-white px-3 py-1.5 rounded-md text-xs font-semibold transition-all flex items-center gap-1.5 shadow-xs disabled:opacity-50 cursor-pointer"
+                >
+                  <Archive size={13} />
+                  {selectedCertificates.length > 0
+                    ? `ZIP Selected (${selectedCertificates.length})`
+                    : `ZIP All Shown (${filteredCertificates.length})`}
+                </button>
+                <button
+                  onClick={() => handleExport("combined_pdf", selectedCertificates.length > 0 ? "selected" : "filtered")}
+                  disabled={exporting || deletingBulk || filteredCertificates.length === 0}
+                  className="bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 px-3 py-1.5 rounded-md text-xs font-semibold transition-all flex items-center gap-1.5 shadow-xs disabled:opacity-50 cursor-pointer"
+                >
+                  <Download size={13} /> Combined PDF
+                </button>
+                {selectedCertificates.length > 0 && (
                   <button
                     onClick={handleBulkDelete}
                     disabled={deletingBulk || exporting}
@@ -918,12 +1312,31 @@ export default function CertificatesPage() {
                     title="Permanently delete selected certificates from Database and Cloudinary"
                   >
                     <Trash2 size={13} className="text-rose-600" />
-                    {deletingBulk ? "Deleting..." : `Delete (${selectedCertIds.length})`}
+                    {deletingBulk ? "Deleting..." : `Delete (${selectedCertificates.length})`}
                   </button>
-                </div>
-              ) : null
-            }
-          />
+                )}
+              </div>
+            </div>
+          )}
+
+          {exportProgress && (
+            <div className="space-y-1">
+              <div className="flex justify-between text-[11px] font-medium text-slate-600">
+                <span>
+                  {exportProgress.done < exportProgress.total
+                    ? `Downloading certificates ${exportProgress.done} / ${exportProgress.total}...`
+                    : "Packaging file..."}
+                </span>
+                <span>{Math.round((exportProgress.done / Math.max(1, exportProgress.total)) * 100)}%</span>
+              </div>
+              <div className="h-1.5 w-full bg-slate-200 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-sky-600 transition-all"
+                  style={{ width: `${(exportProgress.done / Math.max(1, exportProgress.total)) * 100}%` }}
+                />
+              </div>
+            </div>
+          )}
 
           {loadingData ? (
             <div className="space-y-2 py-2">
@@ -947,13 +1360,10 @@ export default function CertificatesPage() {
             <EmptyState
               icon={FileText}
               title="No matching certificates"
-              description={`No certificates found matching "${searchQuery}". Reset filters to show all certificates.`}
+              description="No certificates match the current search and filters. Reset filters to show all certificates."
               action={{
                 label: "Reset Filters",
-                onClick: () => {
-                  setSearchQuery("");
-                  setStatusFilter("all");
-                },
+                onClick: resetFilters,
               }}
             />
           ) : (
@@ -964,13 +1374,16 @@ export default function CertificatesPage() {
                     <th className="p-3 w-10">
                       <input
                         type="checkbox"
-                        checked={selectedCertIds.length === filteredCertificates.length && filteredCertificates.length > 0}
+                        checked={allFilteredSelected}
                         onChange={toggleSelectAll}
+                        title={allFilteredSelected ? "Clear selection" : `Select all ${filteredCertificates.length} shown`}
                         className="rounded border-slate-300 bg-white text-sky-600 focus:ring-0 cursor-pointer"
                       />
                     </th>
                     <th className="p-3">Certificate No</th>
                     <th className="p-3">Student Name</th>
+                    <th className="p-3">School / College</th>
+                    <th className="p-3">Excel Upload</th>
                     <th className="p-3">Status</th>
                     <th className="p-3">Issued Date</th>
                     <th className="p-3 text-right">Actions</th>
@@ -979,8 +1392,14 @@ export default function CertificatesPage() {
                 <tbody className="divide-y divide-slate-100 bg-white">
                   {filteredCertificates.map((cert) => {
                     const isRevoked = cert.status === "revoked";
+                    const college = certificateCollege(cert);
+                    const batchName = certBatchName(cert, batches);
+                    const regNo = String(cert.recipientData?.reg_no || "");
                     return (
-                      <tr key={cert._id} className="hover:bg-slate-50/80 transition-colors">
+                      <tr
+                        key={cert._id}
+                        className={`transition-colors ${selectedCertIds.includes(cert._id) ? "bg-sky-50/60" : "hover:bg-slate-50/80"}`}
+                      >
                         <td className="p-3">
                           <input
                             type="checkbox"
@@ -989,8 +1408,38 @@ export default function CertificatesPage() {
                             className="rounded border-slate-300 bg-white text-sky-600 focus:ring-0 cursor-pointer"
                           />
                         </td>
-                        <td className="p-3 font-mono text-sky-600 font-semibold">{cert.certificateNumber}</td>
-                        <td className="p-3 font-semibold text-slate-900">{cert.studentName}</td>
+                        <td className="p-3 font-mono text-sky-600 font-semibold whitespace-nowrap">{cert.certificateNumber}</td>
+                        <td className="p-3">
+                          <div className="font-semibold text-slate-900">{cert.studentName}</div>
+                          {regNo && <div className="text-[10px] text-slate-400 font-mono">{regNo}</div>}
+                        </td>
+                        <td className="p-3 max-w-[220px]">
+                          {college ? (
+                            <button
+                              onClick={() => applyFilter(setCollegeFilter)(college.toLowerCase())}
+                              title="Show only this college"
+                              className="text-left text-slate-700 hover:text-sky-700 hover:underline line-clamp-2 cursor-pointer"
+                            >
+                              {college}
+                            </button>
+                          ) : (
+                            <span className="text-slate-300">—</span>
+                          )}
+                        </td>
+                        <td className="p-3 max-w-[200px]">
+                          {batchName ? (
+                            <button
+                              onClick={() => applyFilter(setBatchFilter)(certBatchId(cert))}
+                              title="Show only this Excel upload"
+                              className="inline-flex items-center gap-1 text-left text-emerald-700 hover:underline cursor-pointer"
+                            >
+                              <FileSpreadsheet size={12} className="shrink-0" />
+                              <span className="line-clamp-2">{batchName}</span>
+                            </button>
+                          ) : (
+                            <span className="text-slate-400">Single entry</span>
+                          )}
+                        </td>
                         <td className="p-3">
                           <span
                             className={`px-2.5 py-0.5 rounded font-semibold text-[10px] uppercase border ${
@@ -1002,7 +1451,15 @@ export default function CertificatesPage() {
                             {cert.status}
                           </span>
                         </td>
-                        <td className="p-3 text-slate-500">{new Date(cert.issuedAt).toLocaleDateString()}</td>
+                        <td className="p-3 text-slate-500 whitespace-nowrap">
+                          {cert.issuedAt || cert.createdAt
+                            ? new Date(cert.issuedAt || cert.createdAt || "").toLocaleDateString("en-IN", {
+                                day: "2-digit",
+                                month: "short",
+                                year: "numeric",
+                              })
+                            : "—"}
+                        </td>
                         <td className="p-3 text-right space-x-1.5 whitespace-nowrap">
                           {/* Inspect / Dossier */}
                           <button
@@ -1145,20 +1602,17 @@ export default function CertificatesPage() {
                     )}
 
                     {activeSetup?.templateId?.backgroundUrl && (
-                      <div className="absolute inset-0 pointer-events-none">
+                      <div className="absolute inset-0 pointer-events-none" style={{ containerType: "inline-size" }}>
                         {activeSetup.templateId.elements && activeSetup.templateId.elements.length > 0 ? (
                           activeSetup.templateId.elements.map((el, i) => {
-                            const isStudentName = el.id === "el_student_name" || el.variableKey === "student_name";
-                            const posNormY = isStudentName && (el.position?.y || 0) >= 290 ? 280 : (el.position?.y || 0);
-                            const posNormH = isStudentName && (el.position?.y || 0) >= 290 ? 42 : (el.position?.height || 30);
-
+                            if (el.hidden) return null;
                             const tWidth = activeSetup.templateId?.width || 595.28;
                             const tHeight = activeSetup.templateId?.height || 841.89;
 
                             const leftPct = ((el.position?.x || 0) / tWidth) * 100;
-                            const topPct = (posNormY / tHeight) * 100;
+                            const topPct = ((el.position?.y || 0) / tHeight) * 100;
                             const widthPct = ((el.position?.width || 100) / tWidth) * 100;
-                            const heightPct = (posNormH / tHeight) * 100;
+                            const heightPct = ((el.position?.height || 30) / tHeight) * 100;
 
                             if (el.type === "qr") {
                               return (
@@ -1177,56 +1631,31 @@ export default function CertificatesPage() {
                                 </div>
                               );
                             }
+                            if (el.type !== "text" && el.type !== "variable") return null;
 
-                            // Resolve live text accurately
-                            let text = "";
-                            if (el.type === "variable" && el.variableKey) {
-                              if (isStudentName) {
-                                const val = dynamicFormData[el.variableKey] || dynamicFormData.name || "Rahul Sharma";
-                                text = formatStudentNameWithSalutation(val);
-                              } else {
-                                text = dynamicFormData[el.variableKey] || `[${el.variableKey}]`;
-                              }
-                            } else {
-                              text = el.content || "";
-                              if (isStudentName && text) {
-                                text = formatStudentNameWithSalutation(text);
-                              }
-                              if (text.replace(/\s+/g, "") === "THISISTOCERTIFYTHAT") {
-                                text = "THIS IS TO CERTIFY THAT";
-                              }
-                              // Replace variables
-                              text = text.replace(/\{\{\s*college_name\s*\}\}/g, dynamicFormData.college_name || "[College Name]");
-                              text = text.replace(/\{\{\s*start_date\s*\}\}/g, formatCertificateDate(dynamicFormData.start_date) || "[Start Date]");
-                              text = text.replace(/\{\{\s*end_date\s*\}\}/g, formatCertificateDate(dynamicFormData.end_date) || "[End Date]");
-                              text = text.replace(/\{\{\s*domain\s*\}\}/g, dynamicFormData.domain || "[Domain / Project]");
-                              text = text.replace(/\{\{\s*(\w+)\s*\}\}/g, (_, k) => dynamicFormData[k] || `[${k}]`);
-                            }
-
-                            const isCertifyTitle = el.id === "el_certify_title";
-
-                            // Scale font: preview max-w is ~370px vs 595.28 pt => 370 / 595.28 ≈ 0.62
-                            const fontSizePx = Math.max(7, Math.round((el.style?.fontSize || 12) * 0.62));
+                            // Same text resolution and styling rules as the PDF engine
+                            const markup = resolveElementMarkup(el, previewData, (k) => `[${k}]`);
+                            const family = (el.style?.fontFamily || "").toLowerCase();
+                            const isSerif = /times|serif|georgia|playfair|garamond|tinos/.test(family) && !family.includes("sans");
 
                             return (
                               <div
                                 key={i}
-                                className="absolute pointer-events-none flex flex-col justify-center select-none"
+                                className="absolute pointer-events-none flex flex-col justify-center select-none overflow-visible"
                                 style={{
                                   left: `${leftPct}%`,
                                   top: `${topPct}%`,
                                   width: `${widthPct}%`,
                                   height: `${heightPct}%`,
-                                  textAlign: (el.style?.textAlign as React.CSSProperties["textAlign"]) || "center",
-                                  fontFamily: el.style?.fontFamily?.toLowerCase().includes("times") ? "serif" : "sans-serif",
-                                  fontWeight: isStudentName ? 700 : isCertifyTitle ? 700 : el.style?.fontWeight || 400,
-                                  color: isStudentName ? "#03046e" : (el.style?.color || "#1e293b"),
-                                  fontSize: `${fontSizePx}px`,
-                                  lineHeight: 1.25,
+                                  textAlign: el.style?.textAlign || "center",
+                                  fontFamily: isSerif ? '"Times New Roman", Tinos, serif' : '"Open Sans", Helvetica, Arial, sans-serif',
+                                  // Font size in % of the preview width, so it scales exactly like the PDF
+                                  fontSize: `${((el.style?.fontSize || 12) / tWidth) * 100}cqw`,
+                                  lineHeight: el.style?.lineHeight || 1.25,
                                 }}
                               >
-                                <div className="w-full text-center px-1">
-                                  {renderRichPreviewText(text, isStudentName)}
+                                <div className="w-full">
+                                  <RichTextView markup={markup} base={elementBaseStyle(el)} />
                                 </div>
                               </div>
                             );
@@ -1383,6 +1812,8 @@ export default function CertificatesPage() {
                 value={selectedSetupId}
                 onChange={(e) => {
                   setSelectedSetupId(e.target.value);
+                  setBatchId(null);
+                  setFailedRows([]);
                   if (excelRows.length > 0) runPreflightCheck(e.target.value, excelRows);
                 }}
                 required
@@ -1402,8 +1833,15 @@ export default function CertificatesPage() {
                 type="file"
                 accept=".xlsx, .xls, .csv"
                 onChange={handleExcelFileUpload}
-                className="w-full bg-white border border-slate-300 text-slate-700 rounded-lg px-3 py-2 text-xs file:mr-3 file:py-1 file:px-2.5 file:rounded-md file:border-0 file:text-xs file:font-semibold file:bg-sky-600 file:text-white hover:file:bg-sky-500"
+                disabled={bulkGenerating}
+                className="w-full bg-white border border-slate-300 text-slate-700 rounded-lg px-3 py-2 text-xs file:mr-3 file:py-1 file:px-2.5 file:rounded-md file:border-0 file:text-xs file:font-semibold file:bg-sky-600 file:text-white hover:file:bg-sky-500 disabled:opacity-50"
               />
+              {excelFileName && excelRows.length > 0 && (
+                <p className="mt-1.5 text-[11px] text-slate-500 flex items-center gap-1">
+                  <FileSpreadsheet size={12} className="text-emerald-600" />
+                  <span className="font-semibold text-slate-700">{excelFileName}</span> · {excelRows.length} rows loaded
+                </p>
+              )}
             </div>
           </div>
 
@@ -1458,13 +1896,26 @@ export default function CertificatesPage() {
 
                   <button
                     onClick={() => handleBulkGenerate(false)}
-                    disabled={bulkGenerating || excelRows.length === 0}
+                    disabled={bulkGenerating || preflightLoading || excelRows.length === 0 || !selectedSetupId}
                     className="bg-sky-600 hover:bg-sky-500 text-white px-5 py-2 rounded-lg text-sm font-semibold transition-all shadow-sm shadow-sky-600/20 disabled:opacity-50 cursor-pointer"
                   >
                     {bulkGenerating ? `Generating... (${bulkProgress}%)` : `Generate ${excelRows.length} Certificates`}
                   </button>
                 </div>
               </div>
+
+              {missingFieldCounts.length > 0 && (
+                <div className="flex items-start gap-2 bg-amber-50 border border-amber-200 text-amber-800 rounded-lg px-3 py-2 text-xs">
+                  <AlertTriangle size={14} className="mt-0.5 shrink-0" />
+                  <div>
+                    <span className="font-semibold">Some template fields are empty in the spreadsheet:</span>{" "}
+                    {missingFieldCounts.map(([field, count]) => `${field.replace(/_/g, " ")} (${count} rows)`).join(", ")}.
+                    <span className="block text-amber-700/80 mt-0.5">
+                      Check the Excel column headers (e.g. STUDENT NAME, COLLEGE NAME, START DATE) or edit the rows below before generating.
+                    </span>
+                  </div>
+                </div>
+              )}
 
               {bulkGenerating && (
                 <div className="w-full bg-slate-100 rounded-full h-3 overflow-hidden border border-slate-200">
@@ -1504,6 +1955,11 @@ export default function CertificatesPage() {
                           {row.status === "wrapped" && <span className="inline-flex items-center gap-1 text-amber-700 font-semibold bg-amber-50 px-2 py-0.5 rounded border border-amber-200 text-[10px]">⚠ Auto-Wrapped</span>}
                           {row.status === "font_reduced" && <span className="inline-flex items-center gap-1 text-sky-700 font-semibold bg-sky-50 px-2 py-0.5 rounded border border-sky-200 text-[10px]">ℹ Scaled Font</span>}
                           {row.status === "overflow_error" && <span className="inline-flex items-center gap-1 text-slate-700 font-semibold bg-slate-100 px-2 py-0.5 rounded border border-slate-200 text-[10px]">ℹ Auto-Fitted</span>}
+                          {row.missingFields && row.missingFields.length > 0 && (
+                            <div className="mt-1 text-[10px] font-semibold text-rose-600" title={`Empty in Excel: ${row.missingFields.join(", ")}`}>
+                              Missing: {row.missingFields.map((f) => f.replace(/_/g, " ")).join(", ")}
+                            </div>
+                          )}
                         </td>
                         <td className="p-3 text-right">
                           <button

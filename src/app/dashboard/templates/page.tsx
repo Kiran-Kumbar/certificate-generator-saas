@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from "react";
 import {
   FolderKanban,
   Save,
@@ -58,6 +58,10 @@ import {
   CertificateElementType,
   CertificateShapeType,
 } from "@/types/template";
+import { elementBaseStyle, resolveElementMarkup } from "@/lib/element-markup";
+import { formatCertificateDate } from "@/lib/format-date";
+import { RichTextView } from "@/components/editor/RichTextView";
+import { EditorVariable, RichTextEditor, RichTextEditorHandle } from "@/components/editor/RichTextEditor";
 
 interface Template {
   _id: string;
@@ -75,22 +79,60 @@ interface Asset {
   url: string;
 }
 
-function formatStudentNameWithSalutation(name: unknown): string {
-  if (!name) return "";
-  let str = String(name).trim();
-  if (!str) return "";
+// Variables offered in the text editor. Any other Excel column can be added as a custom key.
+const TEMPLATE_VARIABLES: EditorVariable[] = [
+  { key: "student_name", label: "Student Name" },
+  { key: "reg_no", label: "Register No" },
+  { key: "college_name", label: "College / School" },
+  { key: "dept", label: "Department" },
+  { key: "domain", label: "Domain / Project" },
+  { key: "course", label: "Course" },
+  { key: "start_date", label: "Start Date" },
+  { key: "end_date", label: "End Date" },
+  { key: "certificate_number", label: "Certificate No" },
+  { key: "issue_date", label: "Issue Date" },
+];
 
-  // Normalize any variation of Mr./ Ms. or Mr./Ms. or Mr / Ms
-  if (/^mr\.?\s*\/\s*ms\.?\s+/i.test(str)) {
-    return str.replace(/^mr\.?\s*\/\s*ms\.?\s+/i, "Mr./ Ms. ");
-  }
+function isSerifFamily(fontFamily: string | undefined): boolean {
+  const family = (fontFamily || "").toLowerCase();
+  return /times|serif|georgia|playfair|garamond|tinos/.test(family) && !family.includes("sans");
+}
 
-  // If starts with single prefix like Mr., Ms., Mrs., or Miss, replace with Mr./ Ms.
-  if (/^(mr\.?|ms\.?|mrs\.?|miss)\s+/i.test(str)) {
-    str = str.replace(/^(mr\.?|ms\.?|mrs\.?|miss)\s+/i, "");
-  }
-
-  return `Mr./ Ms. ${str}`;
+/** Shrinks text (like the PDF engine's smart-fit) until it fits inside its box. */
+function FitText({
+  fontSize,
+  minFontSize,
+  enabled,
+  children,
+  style,
+}: {
+  fontSize: number;
+  minFontSize: number;
+  enabled: boolean;
+  children: React.ReactNode;
+  style?: React.CSSProperties;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const node = ref.current;
+    if (!node) return;
+    let size = fontSize;
+    node.style.fontSize = `${size}px`;
+    if (!enabled) return;
+    const box = node.parentElement;
+    if (!box) return;
+    let guard = 0;
+    while (node.scrollHeight > box.clientHeight + 1 && size > minFontSize && guard < 60) {
+      size = Math.max(minFontSize, size - 0.5);
+      node.style.fontSize = `${size}px`;
+      guard++;
+    }
+  });
+  return (
+    <div ref={ref} className="w-full pointer-events-none" style={style}>
+      {children}
+    </div>
+  );
 }
 
 // 5 Realistic Student Profiles for Testing Name Lengths & Layouts
@@ -343,6 +385,12 @@ export default function TemplateEditorPage() {
     setTimeout(() => setToast(null), 3500);
   };
 
+  const historyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // Text editor in the properties panel: top toolbar B / I / U / colour act on its selected words
+  const richEditorRef = useRef<RichTextEditorHandle>(null);
+  const colorTargetsSelection = useRef(false);
+  const selectedEl = elements.find((el) => el.id === selectedElementId);
+
   // Push to undo stack
   const pushHistory = useCallback(
     (newElements: CertificateElement[]) => {
@@ -356,6 +404,14 @@ export default function TemplateEditorPage() {
   );
 
   const handleUndo = () => {
+    if (historyTimer.current) {
+      // Uncommitted edits (typing burst): undo goes back to the last saved step
+      clearTimeout(historyTimer.current);
+      historyTimer.current = null;
+      setElements(history[historyIndex]);
+      showToast("Undo applied");
+      return;
+    }
     if (historyIndex > 0) {
       const newIdx = historyIndex - 1;
       setHistoryIndex(newIdx);
@@ -650,11 +706,20 @@ export default function TemplateEditorPage() {
     showToast(`Added ${type} element`);
   };
 
+  // Property edits are grouped into one undo step after a short pause in typing / nudging
+  const updateElementById = (id: string, updates: Partial<CertificateElement>) => {
+    const next = elements.map((el) => (el.id === id ? { ...el, ...updates } : el));
+    setElements(next);
+    if (historyTimer.current) clearTimeout(historyTimer.current);
+    historyTimer.current = setTimeout(() => {
+      historyTimer.current = null;
+      pushHistory(next);
+    }, 600);
+  };
+
   const updateSelectedElement = (updates: Partial<CertificateElement>) => {
     if (!selectedElementId) return;
-    setElements((prev) =>
-      prev.map((el) => (el.id === selectedElementId ? { ...el, ...updates } : el))
-    );
+    updateElementById(selectedElementId, updates);
   };
 
   const duplicateSelectedElement = () => {
@@ -745,9 +810,29 @@ export default function TemplateEditorPage() {
   // Keyboard Shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      const active = document.activeElement as HTMLElement | null;
       const isInput =
-        document.activeElement?.tagName === "INPUT" ||
-        document.activeElement?.tagName === "TEXTAREA";
+        active?.tagName === "INPUT" ||
+        active?.tagName === "TEXTAREA" ||
+        active?.tagName === "SELECT" ||
+        !!active?.isContentEditable;
+
+      if ((e.ctrlKey || e.metaKey) && e.key === "s") {
+        e.preventDefault();
+        handleSaveExistingTemplate();
+        return;
+      }
+      // Inside text fields keep the browser's own copy / paste shortcuts
+      if (isInput && !active?.isContentEditable) return;
+      if (active?.isContentEditable) {
+        const k = e.key.toLowerCase();
+        if ((e.ctrlKey || e.metaKey) && (k === "z" || k === "y")) {
+          e.preventDefault();
+          if (k === "y" || e.shiftKey) handleRedo();
+          else handleUndo();
+        }
+        return;
+      }
 
       if ((e.ctrlKey || e.metaKey) && e.key === "z") {
         e.preventDefault();
@@ -812,8 +897,6 @@ export default function TemplateEditorPage() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   });
 
-  const selectedEl = elements.find((el) => el.id === selectedElementId);
-
   // Proportional Display Calculation
   const isPortrait = tmplWidth < tmplHeight;
   const baseCanvasWidth = isPortrait ? 420 : 600;
@@ -824,6 +907,13 @@ export default function TemplateEditorPage() {
 
   const currentBgUrl = previewUrl || activeTemplate?.backgroundUrl;
   const currentStudent = SAMPLE_STUDENTS[sampleStudentIdx];
+  const previewData = useMemo<Record<string, unknown>>(
+    () => ({
+      ...SAMPLE_STUDENTS[sampleStudentIdx],
+      issue_date: formatCertificateDate(new Date().toISOString().slice(0, 10)),
+    }),
+    [sampleStudentIdx]
+  );
 
   return (
     <div className="space-y-4">
@@ -1057,14 +1147,16 @@ export default function TemplateEditorPage() {
                 {/* Bold, Italic, Underline */}
                 <div className="flex items-center bg-slate-50 border border-slate-200 rounded-lg p-0.5">
                   <button
-                    onClick={() =>
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      if (richEditorRef.current?.applyToSelection("bold")) return;
                       updateSelectedElement({
                         style: {
                           ...selectedEl.style!,
                           fontWeight: (selectedEl.style?.fontWeight || 400) > 500 ? 400 : 700,
                         },
-                      })
-                    }
+                      });
+                    }}
                     className={`p-1.5 rounded transition-colors ${
                       (selectedEl.style?.fontWeight || 400) > 500
                         ? "bg-sky-600 text-white shadow-xs"
@@ -1075,15 +1167,17 @@ export default function TemplateEditorPage() {
                     <Bold size={13} />
                   </button>
                   <button
-                    onClick={() =>
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      if (richEditorRef.current?.applyToSelection("italic")) return;
                       updateSelectedElement({
                         style: {
                           ...selectedEl.style!,
                           fontStyle:
                             selectedEl.style?.fontStyle === "italic" ? "normal" : "italic",
                         },
-                      })
-                    }
+                      });
+                    }}
                     className={`p-1.5 rounded transition-colors ${
                       selectedEl.style?.fontStyle === "italic"
                         ? "bg-sky-600 text-white shadow-xs"
@@ -1094,15 +1188,17 @@ export default function TemplateEditorPage() {
                     <Italic size={13} />
                   </button>
                   <button
-                    onClick={() =>
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      if (richEditorRef.current?.applyToSelection("underline")) return;
                       updateSelectedElement({
                         style: {
                           ...selectedEl.style!,
                           textDecoration:
                             selectedEl.style?.textDecoration === "underline" ? "none" : "underline",
                         },
-                      })
-                    }
+                      });
+                    }}
                     className={`p-1.5 rounded transition-colors ${
                       selectedEl.style?.textDecoration === "underline"
                         ? "bg-sky-600 text-white shadow-xs"
@@ -1119,11 +1215,20 @@ export default function TemplateEditorPage() {
                   <input
                     type="color"
                     value={selectedEl.style?.color || "#000000"}
-                    onChange={(e) =>
+                    onMouseDown={() => {
+                      colorTargetsSelection.current = !!richEditorRef.current?.hasFocus();
+                    }}
+                    onChange={(e) => {
+                      if (
+                        colorTargetsSelection.current &&
+                        richEditorRef.current?.applyToSelection("foreColor", e.target.value, { useSaved: true })
+                      ) {
+                        return;
+                      }
                       updateSelectedElement({
                         style: { ...selectedEl.style!, color: e.target.value },
-                      })
-                    }
+                      });
+                    }}
                     className="w-5 h-5 rounded border border-slate-300 p-0 cursor-pointer"
                     title="Custom Text Color"
                   />
@@ -1131,11 +1236,13 @@ export default function TemplateEditorPage() {
                     {CURATED_COLORS.slice(0, 5).map((c) => (
                       <button
                         key={c.value}
-                        onClick={() =>
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => {
+                          if (richEditorRef.current?.applyToSelection("foreColor", c.value)) return;
                           updateSelectedElement({
                             style: { ...selectedEl.style!, color: c.value },
-                          })
-                        }
+                          });
+                        }}
                         style={{ backgroundColor: c.value }}
                         className="w-3.5 h-3.5 rounded-full border border-slate-300/80 hover:scale-110 transition-transform"
                         title={c.name}
@@ -1666,7 +1773,10 @@ export default function TemplateEditorPage() {
                   const isSelected = el.id === selectedElementId;
                   let label = `Layer ${actualIdx + 1}: ${el.type}`;
                   if (el.variableKey) label = `Variable: {{${el.variableKey}}}`;
-                  else if (el.content) label = el.content.slice(0, 20) + "...";
+                  else if (el.content) {
+                    const plain = el.content.replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim();
+                    label = plain.length > 24 ? plain.slice(0, 24) + "…" : plain;
+                  }
 
                   return (
                     <div
@@ -1684,7 +1794,7 @@ export default function TemplateEditorPage() {
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            updateSelectedElement({ locked: !el.locked });
+                            updateElementById(el.id, { locked: !el.locked });
                           }}
                           className="opacity-70 hover:opacity-100"
                         >
@@ -1694,7 +1804,7 @@ export default function TemplateEditorPage() {
                           type="button"
                           onClick={(e) => {
                             e.stopPropagation();
-                            updateSelectedElement({ hidden: !el.hidden });
+                            updateElementById(el.id, { hidden: !el.hidden });
                           }}
                           className="opacity-70 hover:opacity-100"
                         >
@@ -1873,6 +1983,18 @@ export default function TemplateEditorPage() {
                       return (
                         <div
                           key={el.id}
+                          onDoubleClick={(e) => {
+                            if (previewMode || el.type !== "text") return;
+                            e.stopPropagation();
+                            setSelectedElementId(el.id);
+                            setIsDragging(false);
+                            // Jump to the rich text editor in the properties panel
+                            setTimeout(() => {
+                              const editor = document.getElementById("element-rich-text");
+                              editor?.scrollIntoView({ block: "center", behavior: "smooth" });
+                              editor?.focus();
+                            }, 50);
+                          }}
                           onPointerDown={(e) => {
                             e.stopPropagation();
                             setSelectedElementId(el.id);
@@ -1918,33 +2040,41 @@ export default function TemplateEditorPage() {
                             padding: "2px 4px",
                           }}
                         >
-                          {/* VARIABLE TYPE */}
-                          {el.type === "variable" && (
-                            previewMode ? (
-                              <span className="font-bold tracking-tight text-center leading-tight">
-                                {el.variableKey === "student_name"
-                                  ? formatStudentNameWithSalutation(currentStudent.student_name)
-                                  : currentStudent[el.variableKey as keyof typeof currentStudent] ||
-                                    `{{${el.variableKey}}}`}
-                              </span>
-                            ) : (
-                              <span className="font-bold text-sky-900 bg-sky-50 border border-sky-200 px-1 py-0.5 rounded shadow-2xs text-center leading-tight font-sans">
-                                {"{{" + (el.variableKey || "variable") + "}}"}
-                              </span>
-                            )
-                          )}
-
-                          {/* TEXT TYPE */}
-                          {el.type === "text" && (
-                            <div className="w-full h-full overflow-hidden leading-snug line-clamp-3 text-center">
-                              {previewMode
-                                ? (el.content || "").replace(
-                                    /\{\{\s*(\w+)\s*\}\}/g,
-                                    (_, key) =>
-                                      currentStudent[key as keyof typeof currentStudent] || `{{${key}}}`
-                                  )
-                                : el.content || "Sample Text"}
-                            </div>
+                          {/* TEXT + VARIABLE: same markup & styling rules as the PDF engine */}
+                          {(el.type === "text" || el.type === "variable") && (
+                            <FitText
+                              fontSize={elFontSize}
+                              minFontSize={(el.smartFit?.minFontSize || 8) * scale}
+                              enabled={el.smartFit?.enabled !== false}
+                              style={{
+                                textAlign: el.style?.textAlign || "center",
+                                lineHeight: el.style?.lineHeight || 1.25,
+                                overflowWrap: "anywhere",
+                              }}
+                            >
+                              {previewMode ? (
+                                <RichTextView
+                                  markup={resolveElementMarkup(el, previewData, (k) => `[${k}]`)}
+                                  base={elementBaseStyle(el)}
+                                />
+                              ) : el.type === "variable" && el.variableKey !== "program_text" ? (
+                                <span
+                                  className="rounded bg-sky-100/90 px-1 ring-1 ring-sky-300"
+                                  style={{
+                                    color: elementBaseStyle(el).color,
+                                    fontWeight: elementBaseStyle(el).bold ? 700 : 400,
+                                  }}
+                                >
+                                  {"{{" + (el.variableKey || "variable") + "}}"}
+                                </span>
+                              ) : (
+                                <RichTextView
+                                  markup={el.content || "Double-click to edit text"}
+                                  base={elementBaseStyle(el)}
+                                  highlightVariables
+                                />
+                              )}
+                            </FitText>
                           )}
 
                           {/* LINE TYPE */}
@@ -2316,22 +2446,61 @@ export default function TemplateEditorPage() {
                   <label className="block text-slate-700 font-bold">Dynamic Variable Key</label>
                   <input
                     type="text"
+                    list="template-variable-keys"
                     value={selectedEl.variableKey || ""}
-                    onChange={(e) => updateSelectedElement({ variableKey: e.target.value })}
+                    onChange={(e) =>
+                      updateSelectedElement({
+                        variableKey: e.target.value.toLowerCase().replace(/[^a-z0-9_]+/g, "_"),
+                      })
+                    }
                     className="w-full bg-slate-50 border border-slate-200 text-slate-900 rounded-lg px-2 py-1 text-xs font-mono focus:bg-white focus:border-sky-500"
                   />
+                  <datalist id="template-variable-keys">
+                    {TEMPLATE_VARIABLES.map((v) => (
+                      <option key={v.key} value={v.key}>
+                        {v.label}
+                      </option>
+                    ))}
+                    <option value="program_text">Program paragraph</option>
+                  </datalist>
+                  <p className="text-[10px] text-slate-500 leading-snug">
+                    Filled from the Excel column with this name. Use bold / colour in Typography for the whole value, or
+                    convert to a Text element to mix it with other words.
+                  </p>
+                  {selectedEl.variableKey !== "program_text" && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateSelectedElement({
+                          type: "text",
+                          content: `{{${selectedEl.variableKey || "student_name"}}}`,
+                          variableKey: undefined,
+                        })
+                      }
+                      className="w-full rounded-lg border border-sky-200 bg-sky-50 px-2 py-1 text-[11px] font-bold text-sky-700 hover:bg-sky-100"
+                    >
+                      Convert to editable Text (mix words + variables)
+                    </button>
+                  )}
                 </div>
               )}
 
-              {/* Text Content */}
-              {selectedEl.type === "text" && (
+              {/* Text Content: rich editor (bold / italic / underline / colour any word or variable) */}
+              {(selectedEl.type === "text" ||
+                (selectedEl.type === "variable" && selectedEl.variableKey === "program_text")) && (
                 <div className="pt-2 border-t border-slate-200 space-y-1.5">
-                  <label className="block text-slate-700 font-bold">Text Content</label>
-                  <textarea
-                    rows={3}
+                  <label className="block text-slate-700 font-bold">
+                    {selectedEl.type === "text" ? "Text Content" : "Default Program Text"}
+                  </label>
+                  <RichTextEditor
+                    ref={richEditorRef}
+                    key={selectedEl.id}
+                    id="element-rich-text"
                     value={selectedEl.content || ""}
-                    onChange={(e) => updateSelectedElement({ content: e.target.value })}
-                    className="w-full bg-slate-50 border border-slate-200 text-slate-900 rounded-lg p-2 text-xs font-mono focus:bg-white focus:border-sky-500 leading-relaxed"
+                    base={elementBaseStyle(selectedEl)}
+                    serif={isSerifFamily(selectedEl.style?.fontFamily)}
+                    variables={TEMPLATE_VARIABLES}
+                    onChange={(markup) => updateSelectedElement({ content: markup })}
                   />
                 </div>
               )}

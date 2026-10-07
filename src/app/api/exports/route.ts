@@ -5,6 +5,7 @@ import { verifyAuthToken } from "@/lib/auth";
 import { PDFDocument } from "pdf-lib";
 import * as archiver from "archiver";
 import { Readable } from "stream";
+import { buildExportPaths, ExportGroupBy } from "@/lib/export-naming";
 
 async function getPdfBuffer(url?: string): Promise<Buffer | null> {
   if (!url) return null;
@@ -35,7 +36,7 @@ export async function POST(req: Request) {
       user = await User.findOne();
     }
 
-    const { certificateIds, mode } = await req.json(); // mode: "zip" | "combined_pdf"
+    const { certificateIds, mode, groupBy } = await req.json(); // mode: "zip" | "combined_pdf"
 
     if (!certificateIds || !Array.isArray(certificateIds) || certificateIds.length === 0) {
       return NextResponse.json({ error: "No certificates selected" }, { status: 400 });
@@ -46,7 +47,10 @@ export async function POST(req: Request) {
       query.institutionId = user.institutionId;
     }
 
-    const certificates = await Certificate.find(query);
+    const found = await Certificate.find(query).populate("batchId", "name");
+    // Keep the order the user sees/selected in the library
+    const byId = new Map(found.map((c) => [String(c._id), c]));
+    const certificates = certificateIds.map((id: string) => byId.get(String(id))).filter(Boolean) as typeof found;
 
     if (certificates.length === 0) {
       return NextResponse.json({ error: "No matching certificates found" }, { status: 404 });
@@ -98,13 +102,26 @@ export async function POST(req: Request) {
         stream.destroy(err);
       });
 
+      const validGroups: ExportGroupBy[] = ["none", "batch", "college", "date"];
+      const paths = buildExportPaths(
+        certificates.map((c) => ({
+          _id: String(c._id),
+          certificateNumber: c.certificateNumber,
+          studentName: c.studentName,
+          issuedAt: c.issuedAt,
+          recipientData: c.recipientData as Record<string, unknown>,
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          batchName: (c.batchId as any)?.name,
+        })),
+        validGroups.includes(groupBy) ? groupBy : "none"
+      );
+
       (async () => {
-        for (const cert of certificates) {
+        for (const [index, cert] of certificates.entries()) {
           try {
             const pdfBuffer = await getPdfBuffer(cert.pdfUrl);
             if (!pdfBuffer) continue;
-            const filename = `${cert.certificateNumber}_${cert.studentName.replace(/[^a-zA-Z0-9]/g, "_")}.pdf`;
-            archive.append(pdfBuffer, { name: filename });
+            archive.append(pdfBuffer, { name: paths[index] });
           } catch (e) {
             console.warn(`Failed zipping certificate ${cert.certificateNumber}:`, e);
           }

@@ -1,4 +1,4 @@
-import { PDFDocument, rgb, StandardFonts } from "pdf-lib";
+import { PDFDocument, PDFFont, rgb, StandardFonts } from "pdf-lib";
 import { createCanvas, loadImage, registerFont } from "canvas";
 import QRCode from "qrcode";
 import crypto from "crypto";
@@ -9,7 +9,16 @@ import sharp from "sharp";
 import { registerBundledFonts } from "./fonts";
 export { registerBundledFonts };
 import { CertificateElement, CertificateRenderResult, ElementLayoutResult } from "@/types/template";
-import { calculateSmartFit } from "./smart-fit";
+import {
+  FitResult,
+  RunStyle,
+  fitRichText,
+  paragraphIsBlank,
+  parseRichText,
+  splitParagraphs,
+  stripRichText,
+} from "@/lib/rich-text";
+import { elementBaseStyle, resolveElementMarkup } from "@/lib/element-markup";
 
 function parseColorToRgb(hexColor?: string) {
   if (!hexColor || !hexColor.startsWith("#")) return rgb(0, 0, 0);
@@ -27,75 +36,203 @@ function parseColorToRgb(hexColor?: string) {
 import { formatCertificateDate } from "@/lib/format-date";
 export { formatCertificateDate };
 
-export function formatStudentNameWithSalutation(name: unknown): string {
-  if (!name) return "";
-  let str = String(name).trim();
-  if (!str) return "";
+import { formatStudentNameWithSalutation } from "@/lib/recipient-data";
+export { formatStudentNameWithSalutation };
 
-  // Normalize any variation of Mr./ Ms. or Mr./Ms. or Mr / Ms
-  if (/^mr\.?\s*\/\s*ms\.?\s+/i.test(str)) {
-    return str.replace(/^mr\.?\s*\/\s*ms\.?\s+/i, "Mr./ Ms. ");
+type FontKind = "times" | "courier" | "helvetica";
+
+function resolveFontKind(fontFamily: string): FontKind {
+  const lower = fontFamily.toLowerCase();
+  if (lower.includes("courier") || lower.includes("mono")) return "courier";
+  if (
+    lower.includes("times") ||
+    (lower.includes("serif") && !lower.includes("sans")) ||
+    lower.includes("georgia") ||
+    lower.includes("playfair") ||
+    lower.includes("garamond") ||
+    lower.includes("tinos")
+  ) {
+    return "times";
   }
-
-  // If starts with single prefix like Mr., Ms., Mrs., or Miss, replace with Mr./ Ms.
-  if (/^(mr\.?|ms\.?|mrs\.?|miss)\s+/i.test(str)) {
-    str = str.replace(/^(mr\.?|ms\.?|mrs\.?|miss)\s+/i, "");
-  }
-
-  return `Mr./ Ms. ${str}`;
+  return "helvetica";
 }
 
-export interface TextSegment {
-  text: string;
-  color: string;
-  bold: boolean;
+function canvasFamilyFor(fontFamily: string, kind: FontKind): string {
+  if (kind === "courier") return "Courier, monospace";
+  if (kind === "times") {
+    return fontFamily.toLowerCase().includes("playfair")
+      ? '"Playfair Display", "Times New Roman", serif'
+      : '"Times New Roman", serif';
+  }
+  return '"Open Sans", sans-serif';
 }
 
-export function parseFormattedSegments(
-  raw: string,
-  defaultColor: string,
-  defaultBold: boolean
-): TextSegment[] {
-  const segments: TextSegment[] = [];
-  const regex = /<(blue|b|gold)>(.*?)<\/\1>|([^<]+)/g;
-  let match;
+// Characters the PDF standard fonts (WinAnsi encoding) can draw beyond Latin-1
+const WIN_ANSI_EXTRAS = new Set(Array.from("€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ"));
 
-  while ((match = regex.exec(raw)) !== null) {
-    if (match[3]) {
-      segments.push({
-        text: match[3],
-        color: defaultColor,
-        bold: defaultBold,
-      });
-    } else {
-      const tag = match[1];
-      const inner = match[2];
-      let color = defaultColor;
-      let bold = defaultBold;
+/** Make text drawable with the PDF standard fonts without throwing. */
+function toPdfSafeText(text: string): string {
+  const replaced = text
+    .replace(/[“”]/g, '"')
+    .replace(/[‘’]/g, "'")
+    .replace(/[–—]/g, "-")
+    .replace(/[  -​ ]/g, " ")
+    .replace(/[\t\r\n]/g, " ");
+  let out = "";
+  for (const ch of replaced) {
+    const code = ch.codePointAt(0) || 0;
+    if ((code >= 0x20 && code <= 0x7e) || (code >= 0xa0 && code <= 0xff) || WIN_ANSI_EXTRAS.has(ch)) {
+      out += ch;
+      continue;
+    }
+    const base = ch.normalize("NFKD").replace(/[̀-ͯ]/g, "");
+    if (base && Array.from(base).every((c) => {
+      const cc = c.codePointAt(0) || 0;
+      return (cc >= 0x20 && cc <= 0x7e) || (cc >= 0xa0 && cc <= 0xff);
+    })) {
+      out += base;
+    }
+  }
+  return out;
+}
 
-      if (tag === "blue") {
-        color = "#03046e"; // Reference deep royal blue
-        bold = true;
-      } else if (tag === "gold") {
-        color = "#c59b27";
-        bold = true;
-      } else if (tag === "b") {
-        bold = true;
-      }
+export type PdfFontSet = Record<FontKind, { regular: PDFFont; bold: PDFFont; italic: PDFFont; boldItalic: PDFFont }>;
 
-      if (inner.includes("<")) {
-        segments.push(...parseFormattedSegments(inner, color, bold));
-      } else {
-        segments.push({ text: inner, color, bold });
-      }
+/** Embed the 12 standard PDF fonts used for text layout and rendering. */
+export async function embedStandardFonts(pdfDoc: PDFDocument): Promise<PdfFontSet> {
+  const [h, hb, hi, hbi, t, tb, ti, tbi, c, cb, ci, cbi] = await Promise.all([
+    pdfDoc.embedFont(StandardFonts.Helvetica),
+    pdfDoc.embedFont(StandardFonts.HelveticaBold),
+    pdfDoc.embedFont(StandardFonts.HelveticaOblique),
+    pdfDoc.embedFont(StandardFonts.HelveticaBoldOblique),
+    pdfDoc.embedFont(StandardFonts.TimesRoman),
+    pdfDoc.embedFont(StandardFonts.TimesRomanBold),
+    pdfDoc.embedFont(StandardFonts.TimesRomanItalic),
+    pdfDoc.embedFont(StandardFonts.TimesRomanBoldItalic),
+    pdfDoc.embedFont(StandardFonts.Courier),
+    pdfDoc.embedFont(StandardFonts.CourierBold),
+    pdfDoc.embedFont(StandardFonts.CourierOblique),
+    pdfDoc.embedFont(StandardFonts.CourierBoldOblique),
+  ]);
+  return {
+    helvetica: { regular: h, bold: hb, italic: hi, boldItalic: hbi },
+    times: { regular: t, bold: tb, italic: ti, boldItalic: tbi },
+    courier: { regular: c, bold: cb, italic: ci, boldItalic: cbi },
+  };
+}
+
+/** Format dates and apply alias fallbacks so every {{variable}} resolves. */
+export function normalizeEngineData(
+  data: Record<string, unknown> | undefined,
+  certificateNumber?: string
+): Record<string, unknown> {
+  const normalizedData: Record<string, unknown> = { ...(data || {}) };
+  for (const [k, v] of Object.entries(data || {})) {
+    if (k.toLowerCase().includes("date")) {
+      normalizedData[k] = formatCertificateDate(v);
     }
   }
 
-  if (segments.length === 0 && raw) {
-    segments.push({ text: raw, color: defaultColor, bold: defaultBold });
+  if (normalizedData.student_name) {
+    normalizedData.student_name = formatStudentNameWithSalutation(normalizedData.student_name);
+  } else if (normalizedData.name) {
+    normalizedData.student_name = formatStudentNameWithSalutation(normalizedData.name);
   }
+  if (!normalizedData.college_name && normalizedData.college) {
+    normalizedData.college_name = normalizedData.college;
+  }
+  if (!normalizedData.reg_no && normalizedData.registration_no) {
+    normalizedData.reg_no = normalizedData.registration_no;
+  }
+  if (!normalizedData.domain && (normalizedData.project_domain || normalizedData.project)) {
+    normalizedData.domain = normalizedData.project_domain || normalizedData.project;
+  }
+  if (!normalizedData.dept && normalizedData.department) {
+    normalizedData.dept = normalizedData.department;
+  }
+  if (!normalizedData.certificate_number && certificateNumber) {
+    normalizedData.certificate_number = certificateNumber;
+  }
+  if (!normalizedData.issue_date) {
+    normalizedData.issue_date = formatCertificateDate(new Date().toISOString().slice(0, 10));
+  }
+  return normalizedData;
+}
 
-  return segments;
+export interface TextElementLayout {
+  markup: string;
+  fit: FitResult;
+  lineHeightMultiplier: number;
+  canvasFamily: string;
+  pdfFontFor: (s: RunStyle) => PDFFont;
+}
+
+/**
+ * Resolve a text/variable element's content for one recipient and fit it into its box.
+ * Shared by the renderer and the Excel preflight so both agree on wrapping and shrinking.
+ */
+export function layoutTextElement(
+  el: CertificateElement,
+  normalizedData: Record<string, unknown>,
+  pdfFonts: PdfFontSet
+): TextElementLayout {
+  const { position } = el;
+  const markup = resolveElementMarkup(el, normalizedData);
+
+  const fontSize = el.style?.fontSize || 24;
+  const fontFamily = el.style?.fontFamily || "Helvetica";
+  const familyKind = resolveFontKind(fontFamily);
+  const baseStyle = elementBaseStyle(el);
+
+  const runs = parseRichText(markup, baseStyle);
+
+  const pdfFontFor = (s: RunStyle) => {
+    const set = pdfFonts[familyKind];
+    if (s.bold && s.italic) return set.boldItalic;
+    if (s.bold) return set.bold;
+    if (s.italic) return set.italic;
+    return set.regular;
+  };
+  const measure = (text: string, s: RunStyle, size: number) =>
+    pdfFontFor(s).widthOfTextAtSize(toPdfSafeText(text), size);
+
+  const sf = el.smartFit;
+  const autoShrink = sf?.enabled !== false;
+  const wordWrap = sf?.wordWrap ?? true;
+  const minFontSize = Math.min(fontSize, sf?.minFontSize || Math.max(8, Math.round(fontSize * 0.6)));
+  const lineHeightMultiplier = typeof el.style?.lineHeight === "number" ? el.style.lineHeight : 1.45;
+  const fitOptions = {
+    fontSize,
+    minFontSize,
+    maxWidth: position.width,
+    maxHeight: position.height || 0,
+    lineHeight: lineHeightMultiplier,
+    maxLines: sf?.maxLines && sf.maxLines > 0 ? sf.maxLines : Infinity,
+    wordWrap,
+    autoShrink,
+  };
+
+  // Text with designed line breaks: prefer a gentle shrink that keeps the
+  // author's line breaks, and only re-wrap when that is not enough.
+  const paragraphCount = splitParagraphs(runs).filter((p) => !paragraphIsBlank(p)).length;
+  let fit: FitResult | null = null;
+  if (paragraphCount > 1 && autoShrink) {
+    const keepBreaks = fitRichText(runs, measure, {
+      ...fitOptions,
+      wordWrap: false,
+      minFontSize: Math.max(minFontSize, fontSize * 0.88),
+    });
+    if (!keepBreaks.overflow) fit = keepBreaks;
+  }
+  if (!fit) fit = fitRichText(runs, measure, fitOptions);
+
+  return {
+    markup,
+    fit,
+    lineHeightMultiplier,
+    canvasFamily: canvasFamilyFor(fontFamily, familyKind),
+    pdfFontFor,
+  };
 }
 
 export interface GenerateEngineOptions {
@@ -210,16 +347,7 @@ export async function generateCertificateEngine(
   // 4. Prepare pdf-lib (for vector PDF rendering)
   const pdfDoc = await PDFDocument.create();
   const page = pdfDoc.addPage([docWidth, docHeight]);
-  const helveticaFont = await pdfDoc.embedFont(StandardFonts.Helvetica);
-  const helveticaBold = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
-  const helveticaOblique = await pdfDoc.embedFont(StandardFonts.HelveticaOblique);
-  const helveticaBoldOblique = await pdfDoc.embedFont(StandardFonts.HelveticaBoldOblique);
-  const timesRoman = await pdfDoc.embedFont(StandardFonts.TimesRoman);
-  const timesBold = await pdfDoc.embedFont(StandardFonts.TimesRomanBold);
-  const timesItalic = await pdfDoc.embedFont(StandardFonts.TimesRomanItalic);
-  const timesBoldItalic = await pdfDoc.embedFont(StandardFonts.TimesRomanBoldItalic);
-  const courierFont = await pdfDoc.embedFont(StandardFonts.Courier);
-  const courierBold = await pdfDoc.embedFont(StandardFonts.CourierBold);
+  const pdfFonts = await embedStandardFonts(pdfDoc);
 
   if (options.backgroundUrl) {
     try {
@@ -303,34 +431,7 @@ export async function generateCertificateEngine(
   let hasOverflow = false;
 
   // 5. Process Elements Pipeline
-  // Pre-normalize incoming data: format date values and alias fallbacks
-  const normalizedData: Record<string, unknown> = { ...options.data };
-  for (const [k, v] of Object.entries(options.data || {})) {
-    if (k.toLowerCase().includes("date")) {
-      normalizedData[k] = formatCertificateDate(v);
-    } else {
-      normalizedData[k] = v;
-    }
-  }
-
-  // Alias fallbacks for standard certificate fields
-  if (normalizedData.student_name) {
-    normalizedData.student_name = formatStudentNameWithSalutation(normalizedData.student_name);
-  } else if (normalizedData.name) {
-    normalizedData.student_name = formatStudentNameWithSalutation(normalizedData.name);
-  }
-  if (!normalizedData.college_name && normalizedData.college) {
-    normalizedData.college_name = normalizedData.college;
-  }
-  if (!normalizedData.reg_no && normalizedData.registration_no) {
-    normalizedData.reg_no = normalizedData.registration_no;
-  }
-  if (!normalizedData.domain && (normalizedData.project_domain || normalizedData.project)) {
-    normalizedData.domain = normalizedData.project_domain || normalizedData.project;
-  }
-  if (!normalizedData.dept && normalizedData.department) {
-    normalizedData.dept = normalizedData.department;
-  }
+  const normalizedData = normalizeEngineData(options.data, options.certificateNumber);
 
   // Note: dept and college_name are kept separate — each resolves via its own {{}} placeholder
 
@@ -339,127 +440,23 @@ export async function generateCertificateEngine(
     const { position } = el;
 
     if (el.type === "text" || el.type === "variable") {
-      let rawText = "";
+      const { markup, fit, lineHeightMultiplier, canvasFamily, pdfFontFor } = layoutTextElement(el, normalizedData, pdfFonts);
 
-      const isStudentName = el.id === "el_student_name" || el.variableKey === "student_name";
-
-      if (el.type === "variable" && el.variableKey) {
-        if (el.variableKey === "program_text") {
-          rawText = String(normalizedData.program_text || el.content || "");
-        } else {
-          const val = normalizedData[el.variableKey];
-          let rawVal = val !== undefined && val !== null ? String(val).trim() : (el.content || "");
-          if (isStudentName && rawVal) {
-            rawVal = formatStudentNameWithSalutation(rawVal);
-          }
-          rawText = rawVal;
-        }
-      } else {
-        rawText = el.content || "";
-        if (isStudentName && rawText) {
-          rawText = formatStudentNameWithSalutation(rawText);
-        }
-        // Clean up legacy spaced ribbon title
-        if (rawText.replace(/\s+/g, "") === "THISISTOCERTIFYTHAT") {
-          rawText = "THIS IS TO CERTIFY THAT";
-        }
-      }
-
-      // Replace mustache variables e.g. {{college_name}}, {{start_date}}, {{end_date}}, {{domain}}, {{dept}}
-      rawText = rawText.replace(/\{\{\s*(\w+)\s*\}\}/g, (_, key) => {
-        const val = normalizedData[key];
-        return val !== undefined && val !== null && val !== "" ? String(val) : "";
-      });
-
-      rawText = rawText
-        .replace(/[ \t]+/g, " ")
-        .replace(/,\s*,/g, ",")
-        .replace(/,\s*\./g, ".")
-        .trim();
-
-      const fontSize = el.style?.fontSize || 24;
-      const fontFamily = el.style?.fontFamily || "Helvetica";
-      const fontWeight = el.style?.fontWeight || 400;
-      const isItalic = el.style?.fontStyle === "italic";
-      const hasUnderline = el.style?.textDecoration === "underline";
-      const isTimes = fontFamily.toLowerCase().includes("times") || fontFamily.toLowerCase().includes("serif") || fontFamily.toLowerCase().includes("georgia") || fontFamily.toLowerCase().includes("playfair");
-      const isCourier = fontFamily.toLowerCase().includes("courier") || fontFamily.toLowerCase().includes("mono");
-      const isBold = fontWeight > 500;
-
-      const explicitLines = rawText.split("\n").map((l) => l.trim()).filter(Boolean);
-
-      let finalFontSize = fontSize;
-      let linesToRender: string[] = [];
-
-      if (explicitLines.length > 1) {
-        linesToRender = explicitLines;
-        finalFontSize = fontSize;
-
-        const fontPrefix = isItalic ? "italic " : "";
-        let canvasFamily = '"Times New Roman", Times, "Playfair Display"';
-        let genericFallback = "serif";
-        if (!isTimes) {
-          canvasFamily = isCourier ? "Courier" : '"Open Sans"';
-          genericFallback = isCourier ? "monospace" : "sans-serif";
-        }
-
-        let maxLineWidth = 0;
-        for (const line of linesToRender) {
-          const segs = parseFormattedSegments(line, el.style?.color || "#000000", isBold);
-          let w = 0;
-          for (const s of segs) {
-            const segWeight = s.bold ? "bold" : (isBold ? "bold" : "normal");
-            ctx.font = `${fontPrefix}${segWeight} ${finalFontSize}px ${canvasFamily}, ${genericFallback}`;
-            w += ctx.measureText(s.text).width;
-          }
-          if (w > maxLineWidth) maxLineWidth = w;
-        }
-
-        if (maxLineWidth > position.width && maxLineWidth > 0) {
-          const scale = position.width / maxLineWidth;
-          finalFontSize = Math.max(el.smartFit?.minFontSize || 9.5, Math.floor(finalFontSize * scale * 10) / 10);
-        }
-      } else {
-        const cleanForFit = rawText.replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
-        const fitResult = calculateSmartFit(cleanForFit, {
-          fontSize,
-          fontFamily,
-          fontWeight,
-          maxWidth: position.width,
-          maxLines: el.smartFit?.maxLines || 2,
-          minFontSize: el.smartFit?.minFontSize || 14,
-          wordWrap: el.smartFit?.wordWrap ?? true,
-        });
-
-        if (fitResult.hasOverflow) hasOverflow = true;
-        finalFontSize = fitResult.finalFontSize;
-        linesToRender = fitResult.lines.length > 1 ? fitResult.lines : [rawText];
-      }
+      if (fit.overflow) hasOverflow = true;
+      const finalFontSize = fit.fontSize;
+      const linesToRender = fit.lines;
 
       elementLayouts.push({
         id: el.id,
-        resolvedContent: rawText.replace(/<[^>]+>/g, ""),
+        resolvedContent: stripRichText(markup),
         fontSize: finalFontSize,
-        lines: linesToRender.map((l) => l.replace(/<[^>]+>/g, "")),
-        overflow: false,
-        actionTaken: "none",
+        lines: linesToRender.map((l) => l.map((f) => f.text).join("")),
+        overflow: fit.overflow,
+        actionTaken: fit.shrunk ? "font_reduced" : fit.wrapped ? "wrapped" : "none",
       });
 
-      // Render to Canvas (PNG)
-      const fontPrefix = isItalic ? "italic " : "";
-      const lowerFamily = fontFamily.toLowerCase();
-      let canvasFamily = '"Open Sans"';
-      let genericFallback = "sans-serif";
-      if (lowerFamily.includes("times") || lowerFamily.includes("serif") || lowerFamily.includes("playfair")) {
-        canvasFamily = '"Times New Roman", Times, "Playfair Display"';
-        genericFallback = "serif";
-      } else if (lowerFamily.includes("courier") || lowerFamily.includes("mono")) {
-        canvasFamily = "Courier";
-        genericFallback = "monospace";
-      }
+      if (linesToRender.length === 0) continue;
 
-      const defaultColor = isStudentName ? "#03046e" : (el.style?.color || "#000000");
-      const lineHeightMultiplier = typeof el.style?.lineHeight === "number" ? el.style.lineHeight : 1.45;
       const lineHeight = finalFontSize * lineHeightMultiplier;
 
       // Calculate baseline offset to align with bounding box and match CSS flex centering in preview
@@ -478,109 +475,68 @@ export async function generateCertificateEngine(
         firstLineBaseline = position.y + finalFontSize * 0.82;
       }
 
-      linesToRender.forEach((line, index) => {
-        const lineY = firstLineBaseline + index * lineHeight;
-        const segments = parseFormattedSegments(line, defaultColor, isBold);
+      const alignStart = (lineWidth: number) => {
+        if (el.style?.textAlign === "center") return position.x + (position.width - lineWidth) / 2;
+        if (el.style?.textAlign === "right") return position.x + position.width - lineWidth;
+        return position.x;
+      };
 
-        let totalLineWidth = 0;
-        const measuredCanvasSegments = segments.map((seg) => {
-          const segWeight = seg.bold ? "bold" : (isBold ? "bold" : "normal");
-          const fontSpec = `${fontPrefix}${segWeight} ${finalFontSize}px ${canvasFamily}, ${genericFallback}`;
-          ctx.font = fontSpec;
-          const w = ctx.measureText(seg.text).width;
-          totalLineWidth += w;
-          return { ...seg, font: fontSpec, width: w };
-        });
-
-        let currX = position.x;
-        if (el.style?.textAlign === "center") {
-          currX = position.x + (position.width - totalLineWidth) / 2;
-        } else if (el.style?.textAlign === "right") {
-          currX = position.x + position.width - totalLineWidth;
-        }
-
-        for (const seg of measuredCanvasSegments) {
-          ctx.font = seg.font;
-          ctx.fillStyle = seg.color;
-          ctx.fillText(seg.text, currX, lineY);
-          currX += seg.width;
-        }
-
-        if (hasUnderline) {
-          let uX = position.x;
-          if (el.style?.textAlign === "center") uX = position.x + (position.width - totalLineWidth) / 2;
-          if (el.style?.textAlign === "right") uX = position.x + position.width - totalLineWidth;
-          ctx.beginPath();
-          ctx.lineWidth = Math.max(1, finalFontSize * 0.07);
-          ctx.strokeStyle = defaultColor;
-          ctx.moveTo(uX, lineY + 2);
-          ctx.lineTo(uX + totalLineWidth, lineY + 2);
-          ctx.stroke();
-        }
-      });
-
-      // Render to PDF
-      let pdfFontRegular = helveticaFont;
-      let pdfFontBold = helveticaBold;
-      if (isTimes) {
-        pdfFontRegular = isItalic ? timesItalic : timesRoman;
-        pdfFontBold = isItalic ? timesBoldItalic : timesBold;
-      } else if (isCourier) {
-        pdfFontRegular = courierFont;
-        pdfFontBold = courierBold;
-      } else {
-        pdfFontRegular = isItalic ? helveticaOblique : helveticaFont;
-        pdfFontBold = isItalic ? helveticaBoldOblique : helveticaBold;
-      }
+      const canvasFontFor = (s: RunStyle) =>
+        `${s.italic ? "italic " : ""}${s.bold ? "bold" : "normal"} ${finalFontSize}px ${canvasFamily}`;
 
       linesToRender.forEach((line, index) => {
-        const segments = parseFormattedSegments(line, defaultColor, isBold);
+        if (line.length === 0) return;
+        const baseline = firstLineBaseline + index * lineHeight;
 
-        let totalPdfWidth = 0;
-        const measuredPdfSegments = segments.map((seg) => {
-          const isSegBold = seg.bold || isBold;
-          const segFont = isSegBold ? pdfFontBold : pdfFontRegular;
-
-          const cleanSegText = seg.text
-            .replace(/[\u201C\u201D]/g, '"')
-            .replace(/[\u2018\u2019]/g, "'")
-            .replace(/[\u2013\u2014]/g, "-");
-
-          const w = segFont.widthOfTextAtSize(cleanSegText, finalFontSize);
-          totalPdfWidth += w;
-          return { ...seg, cleanText: cleanSegText, font: segFont, width: w };
+        // Render to Canvas (PNG)
+        const canvasFrags = line.map((frag) => {
+          const font = canvasFontFor(frag);
+          ctx.font = font;
+          return { ...frag, font, width: ctx.measureText(frag.text).width };
         });
-
-        let pdfX = position.x;
-        if (el.style?.textAlign === "center") {
-          pdfX = position.x + (position.width - totalPdfWidth) / 2;
-        } else if (el.style?.textAlign === "right") {
-          pdfX = position.x + position.width - totalPdfWidth;
+        let currX = alignStart(canvasFrags.reduce((s, f) => s + f.width, 0));
+        for (const frag of canvasFrags) {
+          ctx.font = frag.font;
+          ctx.fillStyle = frag.color;
+          ctx.fillText(frag.text, currX, baseline);
+          if (frag.underline && frag.text.trim()) {
+            ctx.beginPath();
+            ctx.lineWidth = Math.max(1, finalFontSize * 0.07);
+            ctx.strokeStyle = frag.color;
+            ctx.moveTo(currX, baseline + 2);
+            ctx.lineTo(currX + frag.width, baseline + 2);
+            ctx.stroke();
+          }
+          currX += frag.width;
         }
 
-        const pdfY = docHeight - (firstLineBaseline + index * lineHeight);
-
-        for (const seg of measuredPdfSegments) {
-          page.drawText(seg.cleanText, {
-            x: pdfX,
-            y: pdfY,
-            size: finalFontSize,
-            font: seg.font,
-            color: parseColorToRgb(seg.color),
-          });
-          pdfX += seg.width;
-        }
-
-        if (hasUnderline) {
-          let uX = position.x;
-          if (el.style?.textAlign === "center") uX = position.x + (position.width - totalPdfWidth) / 2;
-          if (el.style?.textAlign === "right") uX = position.x + position.width - totalPdfWidth;
-          page.drawLine({
-            start: { x: uX, y: pdfY - 2 },
-            end: { x: uX + totalPdfWidth, y: pdfY - 2 },
-            thickness: Math.max(0.75, finalFontSize * 0.06),
-            color: parseColorToRgb(defaultColor),
-          });
+        // Render to PDF (vector)
+        const pdfFrags = line.map((frag) => {
+          const font = pdfFontFor(frag);
+          const cleanText = toPdfSafeText(frag.text);
+          return { ...frag, font, cleanText, width: font.widthOfTextAtSize(cleanText, finalFontSize) };
+        });
+        let pdfX = alignStart(pdfFrags.reduce((s, f) => s + f.width, 0));
+        const pdfY = docHeight - baseline;
+        for (const frag of pdfFrags) {
+          if (frag.cleanText) {
+            page.drawText(frag.cleanText, {
+              x: pdfX,
+              y: pdfY,
+              size: finalFontSize,
+              font: frag.font,
+              color: parseColorToRgb(frag.color),
+            });
+          }
+          if (frag.underline && frag.cleanText.trim()) {
+            page.drawLine({
+              start: { x: pdfX, y: pdfY - 2 },
+              end: { x: pdfX + frag.width, y: pdfY - 2 },
+              thickness: Math.max(0.75, finalFontSize * 0.06),
+              color: parseColorToRgb(frag.color),
+            });
+          }
+          pdfX += frag.width;
         }
       });
     } else if (el.type === "line") {
