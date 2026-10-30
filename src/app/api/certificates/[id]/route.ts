@@ -2,6 +2,8 @@ import { NextResponse } from "next/server";
 import { dbConnect } from "@/lib/mongodb";
 import { Certificate, CertificateSetup, Template, User } from "@/models";
 import { generateCertificateEngine, getAppBaseUrl, formatStudentNameWithSalutation } from "@/services/certificate-engine";
+import { formatCertificateDate } from "@/lib/format-date";
+import { normalizeRecipientData } from "@/lib/recipient-data";
 import { uploadToCloudinary, deleteFromCloudinary, extractCloudinaryPublicId } from "@/services/storage";
 import { verifyAuthToken } from "@/lib/auth";
 import { CertificateElement } from "@/types/template";
@@ -40,15 +42,55 @@ export async function PUT(req: Request, { params }: { params: Promise<{ id: stri
       recipientData,
     } = body;
 
-    // Merge updated recipientData
-    const updatedRecipientData: Record<string, unknown> = {
+    // Merge updated recipientData and synchronize all aliases
+    const mergedRaw: Record<string, unknown> = {
       ...(cert.recipientData || {}),
       ...(recipientData || {}),
     };
 
     if (studentName) {
-      updatedRecipientData["student_name"] = formatStudentNameWithSalutation(studentName);
+      mergedRaw.student_name = studentName;
     }
+
+    if (recipientData?.start_date) {
+      const fStart = formatCertificateDate(recipientData.start_date);
+      mergedRaw.start_date = fStart;
+      mergedRaw["START DATE"] = fStart;
+      mergedRaw["Start Date"] = fStart;
+      mergedRaw.from_date = fStart;
+      mergedRaw.from = fStart;
+    }
+
+    if (recipientData?.end_date) {
+      const fEnd = formatCertificateDate(recipientData.end_date);
+      mergedRaw.end_date = fEnd;
+      mergedRaw["END DATE"] = fEnd;
+      mergedRaw["End Date"] = fEnd;
+      mergedRaw.to_date = fEnd;
+      mergedRaw.to = fEnd;
+      mergedRaw.completion_date = fEnd;
+      mergedRaw["COMPLETION DATE"] = fEnd;
+    }
+
+    if (recipientData?.issue_date) {
+      const fIssue = formatCertificateDate(recipientData.issue_date);
+      mergedRaw.issue_date = fIssue;
+      mergedRaw["ISSUE DATE"] = fIssue;
+      mergedRaw.date = fIssue;
+      mergedRaw["DATE"] = fIssue;
+      const parsedIssue = new Date(recipientData.issue_date);
+      if (!isNaN(parsedIssue.getTime())) {
+        cert.issuedAt = parsedIssue;
+      }
+    } else if (cert.issuedAt) {
+      const fIssue = formatCertificateDate(cert.issuedAt);
+      mergedRaw.issue_date = fIssue;
+      mergedRaw["ISSUE DATE"] = fIssue;
+      mergedRaw.date = fIssue;
+      mergedRaw.issuedAt = cert.issuedAt;
+    }
+
+    const updatedRecipientData = normalizeRecipientData(mergedRaw);
 
     const finalStudentName = formatStudentNameWithSalutation(
       studentName || String(updatedRecipientData["student_name"] || cert.studentName)
@@ -76,6 +118,8 @@ export async function PUT(req: Request, { params }: { params: Promise<{ id: stri
           elements: template.elements as CertificateElement[],
           data: {
             ...updatedRecipientData,
+            issuedAt: cert.issuedAt,
+            issue_date: updatedRecipientData.issue_date || formatCertificateDate(cert.issuedAt),
             program_text: setup?.programText || "",
           },
           certificateNumber: cert.certificateNumber,

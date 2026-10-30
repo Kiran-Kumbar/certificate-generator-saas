@@ -154,7 +154,16 @@ export function normalizeEngineData(
     normalizedData.certificate_number = certificateNumber;
   }
   if (!normalizedData.issue_date) {
-    normalizedData.issue_date = formatCertificateDate(new Date().toISOString().slice(0, 10));
+    if (normalizedData.date) {
+      normalizedData.issue_date = formatCertificateDate(normalizedData.date);
+    } else if (normalizedData.issuedAt) {
+      normalizedData.issue_date = formatCertificateDate(normalizedData.issuedAt);
+    } else {
+      normalizedData.issue_date = formatCertificateDate(new Date().toISOString().slice(0, 10));
+    }
+  }
+  if (!normalizedData.date) {
+    normalizedData.date = normalizedData.issue_date;
   }
   return normalizedData;
 }

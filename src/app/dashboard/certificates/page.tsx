@@ -29,7 +29,7 @@ import {
 } from "lucide-react";
 import * as XLSX from "xlsx";
 import OfficialStamp from "@/components/OfficialStamp";
-import { formatCertificateDate } from "@/lib/format-date";
+import { formatCertificateDate, toDateInputValue } from "@/lib/format-date";
 import { useToast } from "@/components/ui/toast";
 import { Skeleton } from "@/components/ui/skeleton";
 import { EmptyState } from "@/components/ui/empty-state";
@@ -216,14 +216,16 @@ export default function CertificatesPage() {
 
   useEffect(() => {
     if (editCert) {
+      const r = editCert.recipientData || {};
       setEditFormData({
-        student_name: editCert.studentName || String(editCert.recipientData?.student_name || ""),
-        reg_no: String(editCert.recipientData?.reg_no || ""),
-        college_name: String(editCert.recipientData?.college_name || ""),
-        dept: String(editCert.recipientData?.dept || ""),
-        domain: String(editCert.recipientData?.domain || ""),
-        start_date: String(editCert.recipientData?.start_date || ""),
-        end_date: String(editCert.recipientData?.end_date || ""),
+        student_name: editCert.studentName || String(r.student_name || r["STUDENT NAME"] || r.name || ""),
+        reg_no: String(r.reg_no || r["REG.NO"] || r["REG NO"] || r.registration_no || ""),
+        college_name: String(r.college_name || r["COLLEGE NAME"] || r.college || r.institution || ""),
+        dept: String(r.dept || r["DEPT"] || r.department || r.branch || ""),
+        domain: String(r.domain || r["DOMAIN"] || r.project || r.project_domain || ""),
+        start_date: String(r.start_date || r["START DATE"] || r["Start Date"] || r.from_date || r.from || ""),
+        end_date: String(r.end_date || r["END DATE"] || r["End Date"] || r.to_date || r.to || r.completion_date || ""),
+        issue_date: String(r.issue_date || r["ISSUE DATE"] || editCert.issuedAt || ""),
         status: editCert.status || "issued",
       });
     }
@@ -340,7 +342,11 @@ export default function CertificatesPage() {
     try {
       const recipientData = {
         ...dynamicFormData,
-        completion_date: dynamicFormData.completion_date || new Date().toLocaleDateString(),
+        ...(dynamicFormData.completion_date
+          ? { completion_date: dynamicFormData.completion_date }
+          : dynamicFormData.end_date
+          ? { completion_date: dynamicFormData.end_date }
+          : {}),
       };
 
       const res = await fetch("/api/certificates", {
@@ -2320,37 +2326,82 @@ export default function CertificatesPage() {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Start Date</label>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Start Date
+                    {editFormData.start_date && (
+                      <span className="ml-2 text-[11px] font-mono font-medium text-sky-700 bg-sky-50 px-1.5 py-0.5 rounded border border-sky-200">
+                        {formatCertificateDate(editFormData.start_date)}
+                      </span>
+                    )}
+                  </label>
                   <input
-                    type="text"
-                    placeholder="e.g. 25-May-2026"
-                    value={editFormData.start_date || ""}
-                    onChange={(e) => setEditFormData({ ...editFormData, start_date: e.target.value })}
-                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500"
+                    type="date"
+                    value={toDateInputValue(editFormData.start_date)}
+                    onChange={(e) =>
+                      setEditFormData({
+                        ...editFormData,
+                        start_date: e.target.value ? formatCertificateDate(e.target.value) : "",
+                      })
+                    }
+                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500 cursor-pointer"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">End Date</label>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    End Date
+                    {editFormData.end_date && (
+                      <span className="ml-2 text-[11px] font-mono font-medium text-sky-700 bg-sky-50 px-1.5 py-0.5 rounded border border-sky-200">
+                        {formatCertificateDate(editFormData.end_date)}
+                      </span>
+                    )}
+                  </label>
                   <input
-                    type="text"
-                    placeholder="e.g. 14-Aug-2026"
-                    value={editFormData.end_date || ""}
-                    onChange={(e) => setEditFormData({ ...editFormData, end_date: e.target.value })}
-                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500"
+                    type="date"
+                    value={toDateInputValue(editFormData.end_date)}
+                    onChange={(e) =>
+                      setEditFormData({
+                        ...editFormData,
+                        end_date: e.target.value ? formatCertificateDate(e.target.value) : "",
+                      })
+                    }
+                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500 cursor-pointer"
                   />
                 </div>
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">Certificate Status</label>
-                <select
-                  value={editFormData.status || "issued"}
-                  onChange={(e) => setEditFormData({ ...editFormData, status: e.target.value })}
-                  className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500 cursor-pointer"
-                >
-                  <option value="issued">ISSUED (Active & Valid)</option>
-                  <option value="revoked">REVOKED (Invalidated)</option>
-                </select>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Certificate Status</label>
+                  <select
+                    value={editFormData.status || "issued"}
+                    onChange={(e) => setEditFormData({ ...editFormData, status: e.target.value })}
+                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500 cursor-pointer"
+                  >
+                    <option value="issued">ISSUED (Active & Valid)</option>
+                    <option value="revoked">REVOKED (Invalidated)</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Issuance Date
+                    {editFormData.issue_date && (
+                      <span className="ml-2 text-[11px] font-mono font-medium text-sky-700 bg-sky-50 px-1.5 py-0.5 rounded border border-sky-200">
+                        {formatCertificateDate(editFormData.issue_date)}
+                      </span>
+                    )}
+                  </label>
+                  <input
+                    type="date"
+                    value={toDateInputValue(editFormData.issue_date)}
+                    onChange={(e) =>
+                      setEditFormData({
+                        ...editFormData,
+                        issue_date: e.target.value ? formatCertificateDate(e.target.value) : "",
+                      })
+                    }
+                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500 cursor-pointer"
+                  />
+                </div>
               </div>
 
               <div className="pt-3 border-t border-slate-200 flex justify-end gap-3">
@@ -2448,21 +2499,45 @@ export default function CertificatesPage() {
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">Start Date</label>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Start Date
+                    {editPreflightRowData.start_date && (
+                      <span className="ml-2 text-[11px] font-mono font-medium text-sky-700 bg-sky-50 px-1.5 py-0.5 rounded border border-sky-200">
+                        {formatCertificateDate(editPreflightRowData.start_date)}
+                      </span>
+                    )}
+                  </label>
                   <input
-                    type="text"
-                    value={editPreflightRowData.start_date || ""}
-                    onChange={(e) => setEditPreflightRowData({ ...editPreflightRowData, start_date: e.target.value })}
-                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500"
+                    type="date"
+                    value={toDateInputValue(editPreflightRowData.start_date)}
+                    onChange={(e) =>
+                      setEditPreflightRowData({
+                        ...editPreflightRowData,
+                        start_date: e.target.value ? formatCertificateDate(e.target.value) : "",
+                      })
+                    }
+                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500 cursor-pointer"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">End Date</label>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    End Date
+                    {editPreflightRowData.end_date && (
+                      <span className="ml-2 text-[11px] font-mono font-medium text-sky-700 bg-sky-50 px-1.5 py-0.5 rounded border border-sky-200">
+                        {formatCertificateDate(editPreflightRowData.end_date)}
+                      </span>
+                    )}
+                  </label>
                   <input
-                    type="text"
-                    value={editPreflightRowData.end_date || ""}
-                    onChange={(e) => setEditPreflightRowData({ ...editPreflightRowData, end_date: e.target.value })}
-                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500"
+                    type="date"
+                    value={toDateInputValue(editPreflightRowData.end_date)}
+                    onChange={(e) =>
+                      setEditPreflightRowData({
+                        ...editPreflightRowData,
+                        end_date: e.target.value ? formatCertificateDate(e.target.value) : "",
+                      })
+                    }
+                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500 cursor-pointer"
                   />
                 </div>
               </div>

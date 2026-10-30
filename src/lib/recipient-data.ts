@@ -47,19 +47,43 @@ const ALIASES: Record<string, string[]> = {
  */
 export function normalizeRecipientData(raw: Record<string, unknown>): Record<string, unknown> {
   const norm: Record<string, unknown> = { ...raw };
+  
+  // First pass: map exact keys and convert dates
   for (const [k, rawValue] of Object.entries(raw || {})) {
     const v = typeof rawValue === "string" ? rawValue.trim() : rawValue;
     const cleanKey = toVariableKey(k);
     if (!cleanKey) continue;
     norm[cleanKey] = cleanKey.includes("date") ? formatCertificateDate(v) : v;
+  }
 
-    for (const [target, aliases] of Object.entries(ALIASES)) {
-      if (!aliases.includes(cleanKey)) continue;
-      if (v === undefined || v === null || String(v).trim() === "") continue;
-      if (target === "student_name") norm[target] = formatStudentNameWithSalutation(v);
-      else if (target.includes("date")) norm[target] = formatCertificateDate(v);
-      else norm[target] = v;
+  // Second pass: apply targets from aliases (exact keys have highest priority)
+  for (const [target, aliases] of Object.entries(ALIASES)) {
+    // 1. Check if canonical target already exists in raw
+    let foundValue: unknown = undefined;
+    for (const alias of aliases) {
+      if (norm[alias] !== undefined && norm[alias] !== null && String(norm[alias]).trim() !== "") {
+        foundValue = norm[alias];
+        break; // first alias in array has priority (target is always first in aliases list!)
+      }
+    }
+
+    if (foundValue !== undefined && String(foundValue).trim() !== "") {
+      const formatted = target === "student_name"
+        ? formatStudentNameWithSalutation(foundValue)
+        : target.includes("date")
+        ? formatCertificateDate(foundValue)
+        : foundValue;
+
+      norm[target] = formatted;
+
+      // Keep alias keys in sync so templates referencing uppercase or alternate header names get updated
+      for (const alias of aliases) {
+        norm[alias] = formatted;
+        norm[alias.toUpperCase()] = formatted;
+        norm[alias.replace(/_/g, " ").toUpperCase()] = formatted;
+      }
     }
   }
+
   return norm;
 }
