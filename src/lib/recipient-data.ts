@@ -53,7 +53,11 @@ export function normalizeRecipientData(raw: Record<string, unknown>): Record<str
     const v = typeof rawValue === "string" ? rawValue.trim() : rawValue;
     const cleanKey = toVariableKey(k);
     if (!cleanKey) continue;
-    norm[cleanKey] = cleanKey.includes("date") ? formatCertificateDate(v) : v;
+    // A key that is already in canonical form wins: a stale variant (e.g. "STUDENT_NAME"
+    // left from the original import) must not overwrite a freshly edited "student_name".
+    if (cleanKey !== k && Object.prototype.hasOwnProperty.call(raw, cleanKey) &&
+        raw[cleanKey] !== undefined && raw[cleanKey] !== null && String(raw[cleanKey]).trim() !== "") continue;
+    norm[cleanKey] =cleanKey.includes("date") ? formatCertificateDate(v) : v;
   }
 
   // Second pass: apply targets from aliases (exact keys have highest priority)

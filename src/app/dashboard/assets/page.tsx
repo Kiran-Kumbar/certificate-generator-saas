@@ -1,10 +1,12 @@
 "use client";
 
 import { useState, useEffect } from "react";
+import { cachedFetch, isCached, peekJSON } from "@/lib/client-cache";
 import { UploadCloud, Image as ImageIcon, CheckCircle, Trash2 } from "lucide-react";
 import { useToast } from "@/components/ui/toast";
 import { Skeleton } from "@/components/ui/skeleton";
 import { EmptyState } from "@/components/ui/empty-state";
+import { SearchableSelect } from "@/components/ui/searchable-select";
 
 interface Asset {
   _id: string;
@@ -17,17 +19,17 @@ interface Asset {
 
 export default function AssetLibraryPage() {
   const { success, error } = useToast();
-  const [assets, setAssets] = useState<Asset[]>([]);
-  const [loadingAssets, setLoadingAssets] = useState(true);
+  const [assets, setAssets] = useState<Asset[]>(() => peekJSON<{ assets?: Asset[] }>("/api/assets")?.assets ?? []);
+  const [loadingAssets, setLoadingAssets] = useState(() => !isCached("/api/assets"));
   const [uploading, setUploading] = useState(false);
   const [name, setName] = useState("");
   const [type, setType] = useState("signature");
   const [file, setFile] = useState<File | null>(null);
 
   const fetchAssets = async () => {
-    setLoadingAssets(true);
+    setLoadingAssets(!isCached("/api/assets"));
     try {
-      const res = await fetch("/api/assets");
+      const res = await cachedFetch("/api/assets");
       const data = await res.json();
       if (data.assets) setAssets(data.assets);
     } catch (e) {
@@ -105,17 +107,18 @@ export default function AssetLibraryPage() {
 
             <div>
               <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-2">Asset Type</label>
-              <select
+              <SearchableSelect
                 value={type}
-                onChange={(e) => setType(e.target.value)}
-                className="w-full bg-white border border-slate-300 text-slate-900 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
-              >
-                <option value="signature">Signature</option>
-                <option value="stamp">Stamp / Seal</option>
-                <option value="logo">Institution Logo</option>
-                <option value="watermark">Watermark</option>
-                <option value="other">Other Image</option>
-              </select>
+                onChange={setType}
+                aria-label="Asset type"
+                options={[
+                  { value: "signature", label: "Signature" },
+                  { value: "stamp", label: "Stamp / Seal" },
+                  { value: "logo", label: "Institution Logo" },
+                  { value: "watermark", label: "Watermark" },
+                  { value: "other", label: "Other Image" },
+                ]}
+              />
             </div>
 
             <div>

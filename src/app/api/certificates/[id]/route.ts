@@ -1,205 +1,110 @@
 import { NextResponse } from "next/server";
-import { dbConnect } from "@/lib/mongodb";
-import { Certificate, CertificateSetup, Template, User } from "@/models";
-import { generateCertificateEngine, getAppBaseUrl, formatStudentNameWithSalutation } from "@/services/certificate-engine";
+import type mongoose from "mongoose";
+import { Certificate, CertificateSetup } from "@/models";
+import { getAppBaseUrl, formatStudentNameWithSalutation } from "@/services/certificate-engine";
 import { formatCertificateDate } from "@/lib/format-date";
 import { normalizeRecipientData } from "@/lib/recipient-data";
-import { uploadToCloudinary, deleteFromCloudinary, extractCloudinaryPublicId } from "@/services/storage";
-import { verifyAuthToken } from "@/lib/auth";
-import { CertificateElement } from "@/types/template";
+import { deleteFromCloudinary, extractCloudinaryPublicId } from "@/services/storage";
+import { rerenderDocument } from "@/services/issue-document";
+import { ApiError, apiError, isValidObjectId, requireSession } from "@/lib/tenant";
 
-export async function GET(req: Request, { params }: { params: Promise<{ id: string }> }) {
+type Ctx = { params: Promise<{ id: string }> };
+
+async function findScoped(id: string, institutionId: mongoose.Types.ObjectId) {
+  if (!isValidObjectId(id)) throw new ApiError(404, "Certificate not found");
+  const cert = await Certificate.findOne({ _id: id, institutionId });
+  if (!cert) throw new ApiError(404, "Certificate not found");
+  return cert;
+}
+
+export async function GET(req: Request, { params }: Ctx) {
   try {
-    await dbConnect();
-    const auth = verifyAuthToken(req);
-    if (!auth) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-
+    const session = await requireSession(req);
     const { id } = await params;
-    const cert = await Certificate.findById(id).populate("institutionId").populate("setupId");
-    if (!cert) return NextResponse.json({ error: "Certificate not found" }, { status: 404 });
-
+    const cert = await findScoped(id, session.institutionId);
+    await cert.populate({ path: "setupId", match: { institutionId: session.institutionId } });
     return NextResponse.json({ success: true, certificate: cert });
   } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : "Error fetching certificate";
-    return NextResponse.json({ error: errorMsg }, { status: 500 });
+    return apiError(err, "Error fetching certificate");
   }
 }
 
-export async function PUT(req: Request, { params }: { params: Promise<{ id: string }> }) {
+function setDateAliases(target: Record<string, unknown>, keys: string[], value: string) {
+  for (const k of keys) target[k] = value;
+}
+
+export async function PUT(req: Request, { params }: Ctx) {
   try {
-    await dbConnect();
-    const auth = verifyAuthToken(req);
-    if (!auth) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-
+    const session = await requireSession(req, { roles: ["super_admin", "admin", "staff"] });
     const { id } = await params;
-    const cert = await Certificate.findById(id);
-    if (!cert) return NextResponse.json({ error: "Certificate not found" }, { status: 404 });
+    const cert = await findScoped(id, session.institutionId);
 
-    const body = await req.json();
-    const {
-      studentName,
-      status,
-      recipientData,
-    } = body;
+    const body = await req.json().catch(() => ({}));
+    const { studentName, status } = body;
+    const recipientData = (body.recipientData || {}) as Record<string, unknown>;
 
-    // Merge updated recipientData and synchronize all aliases
-    const mergedRaw: Record<string, unknown> = {
-      ...(cert.recipientData || {}),
-      ...(recipientData || {}),
-    };
-
-    if (studentName) {
-      mergedRaw.student_name = studentName;
+    // Switching the design: the new setup must belong to this workspace.
+    if (body.setupId !== undefined && String(body.setupId) !== String(cert.setupId)) {
+      if (!isValidObjectId(body.setupId)) throw new ApiError(400, "Invalid document setup");
+      const setup = await CertificateSetup.exists({ _id: body.setupId, institutionId: session.institutionId });
+      if (!setup) throw new ApiError(404, "Document setup not found");
+      cert.setupId = body.setupId;
     }
 
-    if (recipientData?.start_date) {
-      const fStart = formatCertificateDate(recipientData.start_date);
-      mergedRaw.start_date = fStart;
-      mergedRaw["START DATE"] = fStart;
-      mergedRaw["Start Date"] = fStart;
-      mergedRaw.from_date = fStart;
-      mergedRaw.from = fStart;
+    const merged: Record<string, unknown> = { ...(cert.recipientData || {}), ...recipientData };
+    if (typeof studentName === "string" && studentName.trim()) merged.student_name = studentName.trim();
+
+    if (recipientData.start_date) {
+      setDateAliases(merged, ["start_date", "START DATE", "Start Date", "from_date", "from"],
+        formatCertificateDate(String(recipientData.start_date)));
+    }
+    if (recipientData.end_date) {
+      setDateAliases(merged, ["end_date", "END DATE", "End Date", "to_date", "to", "completion_date", "COMPLETION DATE"],
+        formatCertificateDate(String(recipientData.end_date)));
+    }
+    if (recipientData.issue_date) {
+      const fIssue = formatCertificateDate(String(recipientData.issue_date));
+      setDateAliases(merged, ["issue_date", "ISSUE DATE", "date", "DATE"], fIssue);
+      const parsed = new Date(String(recipientData.issue_date));
+      if (!isNaN(parsed.getTime())) cert.issuedAt = parsed;
+    } else if (cert.issuedAt && !merged.issue_date) {
+      setDateAliases(merged, ["issue_date", "ISSUE DATE", "date"], formatCertificateDate(cert.issuedAt));
     }
 
-    if (recipientData?.end_date) {
-      const fEnd = formatCertificateDate(recipientData.end_date);
-      mergedRaw.end_date = fEnd;
-      mergedRaw["END DATE"] = fEnd;
-      mergedRaw["End Date"] = fEnd;
-      mergedRaw.to_date = fEnd;
-      mergedRaw.to = fEnd;
-      mergedRaw.completion_date = fEnd;
-      mergedRaw["COMPLETION DATE"] = fEnd;
-    }
-
-    if (recipientData?.issue_date) {
-      const fIssue = formatCertificateDate(recipientData.issue_date);
-      mergedRaw.issue_date = fIssue;
-      mergedRaw["ISSUE DATE"] = fIssue;
-      mergedRaw.date = fIssue;
-      mergedRaw["DATE"] = fIssue;
-      const parsedIssue = new Date(recipientData.issue_date);
-      if (!isNaN(parsedIssue.getTime())) {
-        cert.issuedAt = parsedIssue;
-      }
-    } else if (cert.issuedAt) {
-      const fIssue = formatCertificateDate(cert.issuedAt);
-      mergedRaw.issue_date = fIssue;
-      mergedRaw["ISSUE DATE"] = fIssue;
-      mergedRaw.date = fIssue;
-      mergedRaw.issuedAt = cert.issuedAt;
-    }
-
-    const updatedRecipientData = normalizeRecipientData(mergedRaw);
-
-    const finalStudentName = formatStudentNameWithSalutation(
-      studentName || String(updatedRecipientData["student_name"] || cert.studentName)
+    const data = normalizeRecipientData(merged);
+    cert.recipientData = data;
+    cert.studentName = formatStudentNameWithSalutation(
+      String((typeof studentName === "string" && studentName.trim()) || data.student_name || cert.studentName)
     );
+    if (status && ["issued", "revoked", "draft"].includes(status)) cert.status = status;
 
-    // Update fields in DB
-    cert.studentName = finalStudentName;
-    cert.recipientData = updatedRecipientData;
-    if (status && ["issued", "revoked", "draft"].includes(status)) {
-      cert.status = status;
-    }
-
-    // Attempt to re-generate the certificate image and PDF with updated data
-    try {
-      const setup = await CertificateSetup.findById(cert.setupId);
-      let template = setup ? await Template.findById(setup.templateId) : null;
-      if (!template) {
-        template = await Template.findOne({ institutionId: cert.institutionId }).sort({ createdAt: -1 });
-      }
-
-      if (template) {
-        const baseUrl = getAppBaseUrl(req);
-        const renderResult = await generateCertificateEngine({
-          backgroundUrl: template.backgroundUrl,
-          elements: template.elements as CertificateElement[],
-          data: {
-            ...updatedRecipientData,
-            issuedAt: cert.issuedAt,
-            issue_date: updatedRecipientData.issue_date || formatCertificateDate(cert.issuedAt),
-            program_text: setup?.programText || "",
-          },
-          certificateNumber: cert.certificateNumber,
-          width: template.width,
-          height: template.height,
-          baseUrl,
-          verificationToken: cert.verificationToken || undefined,
-        });
-
-        const year = new Date(cert.issuedAt || Date.now()).getFullYear();
-        const folder = `institutions/${cert.institutionId}/certificates/${year}`;
-
-        const pdfUpload = await uploadToCloudinary(renderResult.pdfBuffer, {
-          folder,
-          filename: `${cert.certificateNumber}`,
-          resourceType: "raw",
-        });
-
-        const pngUpload = await uploadToCloudinary(renderResult.pngBuffer, {
-          folder,
-          filename: `${cert.certificateNumber}`,
-          resourceType: "image",
-        });
-
-        cert.pdfUrl = pdfUpload.url;
-        cert.pngUrl = pngUpload.url;
-        cert.verificationToken = renderResult.verificationToken;
-        cert.verificationCodeHash = renderResult.verificationCodeHash;
-      }
-    } catch (reErr) {
-      console.warn("Could not re-render PDF/PNG during certificate update:", reErr);
-    }
-
+    // Re-render with the edited data. If rendering fails nothing is saved, so the
+    // record never disagrees with its PDF.
+    await rerenderDocument(cert, session.institution, getAppBaseUrl(req));
     await cert.save();
 
-    return NextResponse.json({
-      success: true,
-      message: "Certificate updated successfully",
-      certificate: cert,
-    });
+    return NextResponse.json({ success: true, message: "Certificate updated", certificate: cert });
   } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : "Error updating certificate";
-    return NextResponse.json({ error: errorMsg }, { status: 500 });
+    return apiError(err, "Error updating certificate");
   }
 }
 
-
-export async function DELETE(req: Request, { params }: { params: Promise<{ id: string }> }) {
+export async function DELETE(req: Request, { params }: Ctx) {
   try {
-    await dbConnect();
-    const auth = verifyAuthToken(req);
-    if (!auth) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-
+    const session = await requireSession(req, { roles: ["super_admin", "admin"] }); // deleting is admin-only, like applications/programs/assets
     const { id } = await params;
+    const cert = await findScoped(id, session.institutionId);
 
-    const cert = await Certificate.findOne({ _id: id, institutionId: auth.institutionId });
-    if (!cert) return NextResponse.json({ error: "Certificate not found" }, { status: 404 });
+    const pngId = cert.pngUrl ? extractCloudinaryPublicId(cert.pngUrl, "image") : null;
+    const pdfId = cert.pdfUrl ? extractCloudinaryPublicId(cert.pdfUrl, "raw") : null;
+    await Promise.allSettled([
+      pngId ? deleteFromCloudinary(pngId, "image") : Promise.resolve(false),
+      pdfId ? deleteFromCloudinary(pdfId, "raw") : Promise.resolve(false),
+    ]);
 
-    // Delete from Cloudinary (PNG image)
-    if (cert.pngUrl && !cert.pngUrl.startsWith("data:")) {
-      const pngPublicId = extractCloudinaryPublicId(cert.pngUrl, "image");
-      if (pngPublicId) {
-        await deleteFromCloudinary(pngPublicId, "image");
-      }
-    }
-
-    // Delete from Cloudinary (PDF raw file)
-    if (cert.pdfUrl && !cert.pdfUrl.startsWith("data:")) {
-      const pdfPublicId = extractCloudinaryPublicId(cert.pdfUrl, "raw");
-      if (pdfPublicId) {
-        await deleteFromCloudinary(pdfPublicId, "raw");
-      }
-    }
-
-    // Delete from MongoDB
-    await Certificate.deleteOne({ _id: id });
-
-    return NextResponse.json({ success: true, message: "Certificate permanently deleted" });
+    await Certificate.deleteOne({ _id: cert._id, institutionId: session.institutionId });
+    return NextResponse.json({ success: true, message: "Certificate deleted" });
   } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : "Delete error";
-    return NextResponse.json({ error: errorMsg }, { status: 500 });
+    return apiError(err, "Delete error");
   }
 }

@@ -1,288 +1,449 @@
-"use client";
-
+import type { Metadata } from "next";
 import Link from "next/link";
 import {
-  ShieldCheck,
-  Award,
-  FolderKanban,
-  FileSpreadsheet,
-  QrCode,
   ArrowRight,
-  CheckCircle2,
+  BadgeCheck,
+  Building2,
+  ClipboardList,
+  FileSpreadsheet,
+  FileText,
+  Fingerprint,
+  GraduationCap,
+  LayoutTemplate,
   Lock,
-  Layers,
+  Mail,
+  Palette,
+  QrCode,
+  ShieldCheck,
   Sparkles,
+  Users,
+  type LucideIcon,
 } from "lucide-react";
+import { RevealObserver } from "@/components/theme";
+import { SiteNav } from "@/components/marketing/site-nav";
+import { ProductVisual } from "@/components/marketing/product-visual";
+import { VerifyBox } from "@/components/marketing/verify-box";
+import { BrandMark } from "@/components/marketing/brand-mark";
+import { MarketingStyles } from "@/components/marketing/marketing-styles";
+import { Marquee, type MarqueeItem } from "@/components/marketing/marquee";
+import { Spotlight } from "@/components/marketing/spotlight";
+import { Eyebrow, GlowDivider, Shine, gradientText, primaryButton, secondaryButton } from "@/components/marketing/ui";
+
+export const metadata: Metadata = {
+  title: "Onqeva — Student programs, offer letters and verifiable certificates",
+  description:
+    "Onqeva helps colleges and training institutes run student programs end to end: public application forms, automatic offer letters, and certificates anyone can verify by QR code.",
+};
+
+const STEPS: { icon: LucideIcon; title: string; body: string }[] = [
+  {
+    icon: ClipboardList,
+    title: "Student applies",
+    body: "Each program gets its own public application form. Share the link and applications arrive in your workspace.",
+  },
+  {
+    icon: FileText,
+    title: "Offer letter generated",
+    body: "Turn on automatic offers and each applicant receives an offer letter built from your template.",
+  },
+  {
+    icon: GraduationCap,
+    title: "Program runs",
+    body: "Track every participant in one place, with your team working side by side under the right roles.",
+  },
+  {
+    icon: BadgeCheck,
+    title: "Certificate issued",
+    body: "On completion, issue a certificate with a QR code that anyone can scan to confirm it’s genuine.",
+  },
+];
+
+const FEATURES: { icon: LucideIcon; title: string; body: string; wide?: boolean; tone: string }[] = [
+  {
+    icon: ClipboardList,
+    title: "Program forms",
+    body: "A public application page for every program, with your own fields, ready to share in a single link.",
+    wide: true,
+    tone: "from-[#0A5CE6] to-[#00A8FF]",
+  },
+  {
+    icon: FileText,
+    title: "Automatic offer letters",
+    body: "Generated from your template as soon as a student applies, or issued when you choose.",
+    tone: "from-[#1F70F5] to-[#0A5CE6]",
+  },
+  {
+    icon: LayoutTemplate,
+    title: "Template editor",
+    body: "Drag names, dates, signatures, seals and QR codes onto your own design.",
+    tone: "from-[#0A5CE6] to-[#00A8FF]",
+  },
+  {
+    icon: FileSpreadsheet,
+    title: "Excel bulk issue",
+    body: "Upload a spreadsheet, map its columns, preview, then issue a whole batch at once.",
+    tone: "from-[#1F70F5] to-[#0A5CE6]",
+  },
+  {
+    icon: QrCode,
+    title: "QR verification",
+    body: "Every document carries a unique code and QR linking to its public record.",
+    wide: true,
+    tone: "from-[#0A5CE6] to-[#00A8FF]",
+  },
+  {
+    icon: Users,
+    title: "Team roles",
+    body: "Invite colleagues as admins or staff, so everyone has the access their work needs.",
+    tone: "from-[#1F70F5] to-[#0A5CE6]",
+  },
+  {
+    icon: Mail,
+    title: "Email delivery",
+    body: "Send documents straight to students’ inboxes, branded with your institute’s details.",
+    wide: true,
+    tone: "from-[#0A5CE6] to-[#00A8FF]",
+  },
+  {
+    icon: Palette,
+    title: "Your own branding",
+    body: "Each institute gets its own workspace, logo, colours and public pages.",
+    wide: true,
+    tone: "from-[#1F70F5] to-[#0A5CE6]",
+  },
+];
+
+const MARQUEE: MarqueeItem[] = [
+  { icon: <ClipboardList />, label: "Application forms" },
+  { icon: <FileText />, label: "Offer letters" },
+  { icon: <BadgeCheck />, label: "Certificates" },
+  { icon: <QrCode />, label: "QR verification" },
+  { icon: <FileSpreadsheet />, label: "Excel bulk issue" },
+  { icon: <Palette />, label: "Institute branding" },
+  { icon: <Users />, label: "Team roles" },
+  { icon: <Mail />, label: "Email delivery" },
+  { icon: <ShieldCheck />, label: "Revocation" },
+  { icon: <Building2 />, label: "Multi-institute" },
+];
+
+const TRUST: { icon: LucideIcon; title: string; body: string }[] = [
+  {
+    icon: Building2,
+    title: "Isolated by institute",
+    body: "Every institute works in its own tenant. Programs, templates, students and documents are scoped to it and never shared with another workspace.",
+  },
+  {
+    icon: Lock,
+    title: "Student data stays private",
+    body: "Applications and student records are visible only to signed-in members of your team. Public verification shows just what is needed to confirm a document.",
+  },
+  {
+    icon: Fingerprint,
+    title: "Tamper-evident verification",
+    body: "Scanning a document shows the details held by the issuing institute, so an altered copy stands out. Revoked documents show as revoked.",
+  },
+];
+
+function SectionHeader({
+  eyebrow,
+  icon,
+  title,
+  body,
+  id,
+}: {
+  eyebrow: string;
+  icon?: LucideIcon;
+  title: React.ReactNode;
+  body?: string;
+  id: string;
+}) {
+  return (
+    <div data-reveal className="mx-auto max-w-2xl text-center">
+      <Eyebrow icon={icon}>{eyebrow}</Eyebrow>
+      <h2
+        id={id}
+        className="mt-5 text-balance text-3xl font-semibold tracking-[-0.02em] text-slate-900 sm:text-[44px] sm:leading-[1.08]"
+      >
+        {title}
+      </h2>
+      {body && <p className="mt-4 text-pretty text-lg leading-relaxed text-slate-600">{body}</p>}
+    </div>
+  );
+}
 
 export default function HomePage() {
+  const year = new Date().getFullYear();
+
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-800 flex flex-col selection:bg-sky-600 selection:text-white">
-      {/* ─── NAVBAR ─── */}
-      <header className="border-b border-slate-200 bg-white/95 backdrop-blur-md sticky top-0 z-50">
-        <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8 h-14 sm:h-16 flex items-center justify-between gap-2">
-          {/* Brand Logo */}
-          <Link href="/" className="flex items-center gap-2 sm:gap-3 group shrink min-w-0">
-            <div className="w-8 h-8 sm:w-10 sm:h-10 bg-white border border-slate-200 rounded-lg sm:rounded-xl flex items-center justify-center p-1 sm:p-1.5 shadow-xs shrink-0 group-hover:border-sky-300 transition-colors">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img src="/onqeva-logo.png" alt="Onqeva Logo" className="w-full h-full object-contain" />
-            </div>
-            <div className="min-w-0">
-              <span className="font-bold text-slate-900 text-sm sm:text-base tracking-tight block whitespace-nowrap truncate">
-                Onqeva
-              </span>
-              <span className="text-[10px] text-sky-600 font-semibold tracking-wide uppercase hidden sm:block -mt-0.5 whitespace-nowrap">
-                Certificate Platform
-              </span>
-            </div>
-          </Link>
+    <div className="relative isolate flex min-h-screen flex-col overflow-x-clip text-slate-900">
+      <MarketingStyles />
+      <RevealObserver />
 
-          {/* Right Action Buttons */}
-          <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
-            <Link
-              href="/login"
-              className="text-xs font-semibold text-slate-600 hover:text-slate-900 px-2.5 sm:px-3.5 py-1.5 sm:py-2 rounded-lg sm:rounded-xl hover:bg-slate-100 transition-all whitespace-nowrap"
-            >
-              Sign In
-            </Link>
-            <Link
-              href="/dashboard"
-              className="bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold px-2.5 sm:px-4 py-1.5 sm:py-2 rounded-lg sm:rounded-xl shadow-sm shadow-sky-600/20 transition-all flex items-center gap-1 sm:gap-1.5 group cursor-pointer whitespace-nowrap"
-            >
-              <span>
-                <span className="hidden sm:inline">Launch </span>Dashboard
-              </span>
-              <ArrowRight size={13} className="group-hover:translate-x-0.5 transition-transform shrink-0" />
-            </Link>
-          </div>
-        </div>
-      </header>
+      {/* Ambient background */}
+      <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 top-0 -z-10 h-[1100px] overflow-hidden">
+        <div className="absolute inset-0 bg-grid opacity-60 mask-fade-b" />
+        <div className="absolute left-1/2 top-[-260px] h-[640px] w-[1100px] max-w-[180vw] -translate-x-1/2 rounded-full bg-[radial-gradient(closest-side,rgb(10_92_230/0.28),transparent)] blur-2xl animate-aurora dark:bg-[radial-gradient(closest-side,rgb(10_92_230/0.2),transparent)]" />
+        <div className="absolute right-[-160px] top-[180px] h-[420px] w-[420px] rounded-full bg-[radial-gradient(closest-side,rgb(0_168_255/0.22),transparent)] blur-2xl animate-aurora [animation-delay:-6s] dark:bg-[radial-gradient(closest-side,rgb(10_92_230/0.12),transparent)]" />
+        <div className="absolute left-[-180px] top-[420px] h-[420px] w-[420px] rounded-full bg-[radial-gradient(closest-side,rgb(10_92_230/0.1),transparent)] blur-2xl animate-aurora [animation-delay:-12s] dark:bg-[radial-gradient(closest-side,rgb(10_92_230/0.07),transparent)]" />
+      </div>
 
-      {/* ─── MAIN CONTENT ─── */}
-      <main className="flex-1">
-        {/* Hero Section */}
-        <section className="relative overflow-hidden pt-16 pb-20 lg:pt-24 lg:pb-28">
-          {/* Subtle Ambient Background Gradients */}
-          <div className="absolute top-1/4 left-1/2 -translate-x-1/2 -translate-y-1/2 w-[650px] h-[350px] bg-sky-400/10 blur-[130px] rounded-full pointer-events-none" />
-          <div className="absolute top-1/3 left-1/4 w-[300px] h-[300px] bg-blue-400/10 blur-[100px] rounded-full pointer-events-none" />
+      <a
+        href="#main"
+        className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-[60] focus:rounded-lg focus:bg-white focus:px-4 focus:py-3 focus:text-sm focus:font-medium focus:shadow-lg"
+      >
+        Skip to content
+      </a>
 
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 relative z-10">
-            <div className="text-center max-w-3xl mx-auto space-y-6">
-              {/* Pill Badge */}
-              <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-sky-50 border border-sky-200 text-sky-700 text-xs font-semibold shadow-xs">
-                <ShieldCheck size={14} className="text-sky-600" />
-                <span>Enterprise Certificate Generation &amp; Verification</span>
+      <SiteNav />
+
+      <main id="main" className="flex-1">
+        {/* ─── Hero ─── */}
+        <section aria-labelledby="hero-title" className="relative">
+          <div className="relative mx-auto max-w-6xl px-4 pb-14 pt-16 sm:px-6 sm:pt-24 lg:pb-20">
+            <div className="mx-auto max-w-3xl text-center">
+              <div className="animate-fade-up">
+                <Eyebrow icon={Sparkles}>For colleges and training institutes</Eyebrow>
               </div>
-
-              {/* Main Headline */}
-              <h1 className="text-4xl sm:text-5xl lg:text-6xl font-extrabold text-slate-900 tracking-tight leading-[1.15]">
-                Generate &amp; Verify Certificates{" "}
-                <span className="bg-gradient-to-r from-sky-600 via-sky-500 to-blue-700 bg-clip-text text-transparent">
-                  from Excel in Seconds
-                </span>
+              <h1
+                id="hero-title"
+                className="mt-6 animate-fade-up text-balance text-[42px] font-semibold leading-[1.02] tracking-[-0.035em] text-slate-900 [animation-delay:80ms] sm:text-6xl lg:text-[76px]"
+              >
+                From application to certificate.{" "}
+                <span className={gradientText}>In one place.</span>
               </h1>
-
-              {/* Subheadline */}
-              <p className="text-base sm:text-lg text-slate-600 leading-relaxed max-w-2xl mx-auto">
-                Issue tamper-proof certificates in bulk with official templates, dynamic typography, 
-                automatic Excel column mapping, and live cryptographic QR verification.
+              <p className="mx-auto mt-6 max-w-2xl animate-fade-up text-pretty text-lg leading-relaxed text-slate-600 [animation-delay:160ms] sm:text-xl">
+                Onqeva runs your student programs end to end — a public application form, an automatic
+                offer letter, and a certificate anyone can verify with a scan.
               </p>
-
-              {/* Primary Actions */}
-              <div className="flex flex-wrap items-center justify-center gap-3 pt-3">
-                <Link
-                  href="/dashboard"
-                  className="bg-sky-600 hover:bg-sky-500 text-white font-semibold px-6 py-3.5 rounded-xl shadow-md shadow-sky-600/25 transition-all flex items-center gap-2 group text-sm"
-                >
-                  <Award size={18} />
-                  <span>Launch Dashboard</span>
-                  <ArrowRight size={16} className="group-hover:translate-x-0.5 transition-transform" />
+              <div className="mt-10 flex animate-fade-up flex-col items-center justify-center gap-3 [animation-delay:240ms] sm:flex-row">
+                <Link href="/login" className={`${primaryButton} min-h-12 w-full rounded-full px-7 text-base sm:w-auto`}>
+                  <Shine />
+                  Sign in to your workspace
+                  <ArrowRight
+                    aria-hidden="true"
+                    className="h-4 w-4 transition-transform duration-300 group-hover/btn:translate-x-0.5"
+                  />
                 </Link>
-
-                <Link
-                  href="/login"
-                  className="bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 font-semibold px-6 py-3.5 rounded-xl transition-all flex items-center gap-2 text-sm shadow-xs"
-                >
-                  <Lock size={16} className="text-slate-500" />
-                  <span>Sign In</span>
-                </Link>
+                <a href="#verify" className={`${secondaryButton} min-h-12 w-full px-7 text-base sm:w-auto`}>
+                  <QrCode aria-hidden="true" className="h-4 w-4 text-sky-600" />
+                  Verify a document
+                </a>
               </div>
+              <ul className="mt-8 flex animate-fade-up flex-wrap items-center justify-center gap-x-6 gap-y-2 text-sm text-slate-500 [animation-delay:320ms]">
+                {["Own branding per institute", "QR on every document", "No student login needed"].map((t) => (
+                  <li key={t} className="inline-flex items-center gap-1.5">
+                    <BadgeCheck aria-hidden="true" className="h-4 w-4 text-emerald-500" />
+                    {t}
+                  </li>
+                ))}
+              </ul>
+            </div>
 
-              {/* Key Features Badges */}
-              <div className="flex flex-wrap items-center justify-center gap-6 pt-8 text-xs font-medium text-slate-600">
-                <div className="flex items-center gap-2">
-                  <CheckCircle2 size={16} className="text-emerald-600" />
-                  <span>Bulk Excel Data Auto-Mapping</span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <CheckCircle2 size={16} className="text-emerald-600" />
-                  <span>Canva-Style Template Studio</span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <CheckCircle2 size={16} className="text-emerald-600" />
-                  <span>SHA-256 Tamper-Proof QR Verification</span>
-                </div>
+            <div className="relative mx-auto mt-16 max-w-5xl sm:mt-20">
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-x-10 -top-10 bottom-10 -z-10 rounded-[40px] bg-gradient-to-b from-sky-500/25 via-[#00A8FF]/10 to-transparent blur-3xl dark:from-sky-500/[0.18] dark:via-transparent"
+              />
+              <div className="oq-tilt-in">
+                <ProductVisual />
               </div>
+            </div>
+          </div>
+
+          <div className="mx-auto max-w-5xl px-4 pb-6 sm:px-6">
+            <Marquee items={MARQUEE} label="What Onqeva handles" />
+          </div>
+        </section>
+
+        {/* ─── How it works ─── */}
+        <section id="how-it-works" aria-labelledby="how-title" className="relative scroll-mt-24 py-20 sm:py-28">
+          <div className="mx-auto max-w-6xl px-4 sm:px-6">
+            <SectionHeader
+              id="how-title"
+              eyebrow="How it works"
+              icon={Sparkles}
+              title={
+                <>
+                  One flow, from first application <span className={gradientText}>to final certificate.</span>
+                </>
+              }
+              body="Set up a program once. Onqeva carries each student through it."
+            />
+
+            <div data-reveal className="relative mt-16">
+              {/* connecting line (desktop) */}
+              <div aria-hidden="true" className="absolute left-[12.5%] right-[12.5%] top-[27px] hidden h-px bg-slate-200 lg:block">
+                <div className="oq-draw-x h-full w-full bg-gradient-to-r from-[#0A5CE6] via-[#2F7DFF] to-[#00A8FF]" />
+              </div>
+              <ol className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                {STEPS.map((s, i) => (
+                  <li key={s.title} className="relative flex flex-col items-center text-center lg:px-2">
+                    <span
+                      className="oq-light relative z-10 flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-sky-500 to-[#00A8FF] text-[#fff] shadow-[0_10px_30px_-8px_rgb(10_92_230/0.7)] ring-4 ring-[var(--background)]"
+                      style={{ "--oq-d": `${300 + i * 220}ms` } as React.CSSProperties}
+                    >
+                      <s.icon aria-hidden="true" className="h-6 w-6" />
+                    </span>
+                    <span className="mt-5 text-xs font-semibold uppercase tracking-[0.14em] text-sky-600">Step {i + 1}</span>
+                    <h3 className="mt-2 text-lg font-semibold tracking-tight">{s.title}</h3>
+                    <p className="mt-2 max-w-[260px] text-[15px] leading-relaxed text-slate-600">{s.body}</p>
+                  </li>
+                ))}
+              </ol>
             </div>
           </div>
         </section>
 
-        {/* ─── 3 CORE CAPABILITIES ─── */}
-        <section className="py-20 border-t border-slate-200 bg-white">
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-            <div className="text-center max-w-2xl mx-auto mb-14 space-y-3">
-              <span className="text-xs font-semibold uppercase tracking-widest text-sky-600">Platform Features</span>
-              <h2 className="text-2xl sm:text-3xl font-bold text-slate-900 tracking-tight">
-                Everything You Need for Certificate Issuance
+        <GlowDivider />
+
+        {/* ─── Features (bento) ─── */}
+        <section id="features" aria-labelledby="features-title" className="scroll-mt-24 py-20 sm:py-28">
+          <div className="mx-auto max-w-6xl px-4 sm:px-6">
+            <SectionHeader
+              id="features-title"
+              eyebrow="Features"
+              icon={LayoutTemplate}
+              title="Everything an institute needs to issue documents it can stand behind."
+            />
+            <Spotlight className="mt-14">
+              <ul className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+                {FEATURES.map((f, i) => (
+                  <li
+                    key={f.title}
+                    data-reveal
+                    style={{ "--reveal-delay": `${(i % 4) * 80}ms` } as React.CSSProperties}
+                    className={`oq-spot group rounded-3xl border border-slate-200/80 bg-white/70 p-6 backdrop-blur transition-transform duration-500 ease-apple hover:-translate-y-1 dark:bg-white/60 ${
+                      f.wide ? "lg:col-span-2" : ""
+                    }`}
+                  >
+                    <span
+                      className={`flex h-11 w-11 items-center justify-center rounded-2xl bg-gradient-to-br ${f.tone} text-[#fff] shadow-[0_8px_20px_-8px_rgb(10_40_110/0.55)] transition-transform duration-500 ease-apple group-hover:-rotate-6 group-hover:scale-110`}
+                    >
+                      <f.icon aria-hidden="true" className="h-5 w-5" />
+                    </span>
+                    <h3 className="mt-5 text-base font-semibold tracking-tight">{f.title}</h3>
+                    <p className="mt-1.5 text-[15px] leading-relaxed text-slate-600">{f.body}</p>
+                  </li>
+                ))}
+              </ul>
+            </Spotlight>
+          </div>
+        </section>
+
+        {/* ─── Verify ─── */}
+        <section id="verify" aria-labelledby="verify-title" className="scroll-mt-24 px-4 pb-20 sm:px-6 sm:pb-28">
+          <div
+            data-reveal
+            className="glow-border relative mx-auto max-w-4xl overflow-hidden rounded-[32px] border border-slate-200/80 bg-gradient-to-b from-sky-50/90 to-white px-6 py-12 shadow-[0_24px_64px_-32px_rgb(15_23_42/0.25)] sm:px-12 sm:py-16 dark:from-[#161618] dark:to-[#0E0E10] dark:border-[#fff]/[0.08] dark:shadow-[0_30px_80px_-30px_rgb(0_0_0/0.9)]"
+          >
+            <div aria-hidden="true" className="pointer-events-none absolute inset-0 bg-grid opacity-60 mask-radial" />
+            <div className="relative mx-auto max-w-2xl text-center">
+              <span className="relative mx-auto flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-sky-500 to-[#00A8FF] text-[#fff] shadow-[0_12px_30px_-8px_rgb(10_92_230/0.7)] animate-float">
+                <QrCode aria-hidden="true" className="h-7 w-7" />
+              </span>
+              <h2
+                id="verify-title"
+                className="mt-6 text-balance text-3xl font-semibold tracking-[-0.02em] sm:text-[44px] sm:leading-[1.08]"
+              >
+                Verify a document
               </h2>
-              <p className="text-xs sm:text-sm text-slate-500">
-                High-performance architecture built for accuracy, speed, and trusted verification.
+              <p className="mt-4 text-pretty text-lg leading-relaxed text-slate-600">
+                Received an offer letter or certificate issued with Onqeva? Check it against the issuing
+                institute’s record. No account needed.
               </p>
             </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-8">
-              {/* Feature 1 */}
-              <div className="bg-slate-50 border border-slate-200 rounded-2xl p-7 relative group hover:border-sky-300 hover:shadow-md transition-all">
-                <div className="w-12 h-12 bg-sky-100 text-sky-700 rounded-xl flex items-center justify-center mb-5">
-                  <FileSpreadsheet size={24} />
-                </div>
-                <h3 className="text-base font-bold text-slate-900 mb-2">
-                  Excel Bulk Generation
-                </h3>
-                <p className="text-xs text-slate-600 leading-relaxed">
-                  Drop your student spreadsheet (.xlsx). Our engine automatically detects headers, parses dates, verifies data completeness, and creates batch certificates with one click.
-                </p>
-              </div>
-
-              {/* Feature 2 */}
-              <div className="bg-slate-50 border border-slate-200 rounded-2xl p-7 relative group hover:border-sky-300 hover:shadow-md transition-all">
-                <div className="w-12 h-12 bg-blue-100 text-blue-700 rounded-xl flex items-center justify-center mb-5">
-                  <FolderKanban size={24} />
-                </div>
-                <h3 className="text-base font-bold text-slate-900 mb-2">
-                  Canva-Style Template Studio
-                </h3>
-                <p className="text-xs text-slate-600 leading-relaxed">
-                  Position student variables, institutional stamps, authorized signatures, and custom graphics with precision on an interactive canvas editor.
-                </p>
-              </div>
-
-              {/* Feature 3 */}
-              <div className="bg-slate-50 border border-slate-200 rounded-2xl p-7 relative group hover:border-sky-300 hover:shadow-md transition-all">
-                <div className="w-12 h-12 bg-emerald-100 text-emerald-700 rounded-xl flex items-center justify-center mb-5">
-                  <QrCode size={24} />
-                </div>
-                <h3 className="text-base font-bold text-slate-900 mb-2">
-                  Cryptographic QR Verification
-                </h3>
-                <p className="text-xs text-slate-600 leading-relaxed">
-                  Every certificate embeds a unique SHA-256 cryptographic verification token. Anyone can scan the QR code to instantly verify its authenticity online.
-                </p>
-              </div>
+            <div className="relative mx-auto mt-10 max-w-2xl">
+              <VerifyBox />
             </div>
           </div>
         </section>
 
-        {/* ─── 3 STEP WORKFLOW ─── */}
-        <section className="py-20 border-t border-slate-200 bg-slate-50">
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-            <div className="text-center max-w-2xl mx-auto mb-14 space-y-3">
-              <span className="text-xs font-semibold uppercase tracking-widest text-sky-600">Simple Workflow</span>
-              <h2 className="text-2xl sm:text-3xl font-bold text-slate-900 tracking-tight">
-                3 Steps to Issued Certificates
+        {/* ─── Trust & security ─── */}
+        <section id="security" aria-labelledby="trust-title" className="scroll-mt-24 py-20 sm:py-28">
+          <div className="mx-auto max-w-6xl px-4 sm:px-6">
+            <SectionHeader
+              id="trust-title"
+              eyebrow="Security"
+              icon={ShieldCheck}
+              title="Built to be trusted by students, institutes and employers."
+            />
+            <Spotlight className="mt-14">
+              <ul className="grid gap-4 md:grid-cols-3">
+                {TRUST.map((t, i) => (
+                  <li
+                    key={t.title}
+                    data-reveal
+                    style={{ "--reveal-delay": `${i * 100}ms` } as React.CSSProperties}
+                    className="oq-spot rounded-3xl border border-slate-200/80 bg-white/70 p-7 backdrop-blur dark:bg-white/60"
+                  >
+                    <span className="flex h-11 w-11 items-center justify-center rounded-2xl bg-sky-50 text-sky-600 ring-1 ring-sky-200/70">
+                      <t.icon aria-hidden="true" className="h-5 w-5" />
+                    </span>
+                    <h3 className="mt-6 text-lg font-semibold tracking-tight">{t.title}</h3>
+                    <p className="mt-2 text-[15px] leading-relaxed text-slate-600">{t.body}</p>
+                  </li>
+                ))}
+              </ul>
+            </Spotlight>
+          </div>
+        </section>
+
+        {/* ─── Final CTA ─── */}
+        <section aria-labelledby="cta-title" className="px-4 pb-20 sm:px-6 sm:pb-28">
+          <div
+            data-reveal
+            className="relative mx-auto max-w-6xl overflow-hidden rounded-[32px] border border-[#fff]/[0.08] bg-[radial-gradient(90%_120%_at_100%_0%,rgb(10_92_230/0.35)_0%,transparent_55%),linear-gradient(180deg,#151517_0%,#0C0C0D_100%)] px-6 py-16 text-center text-[#fff] shadow-[inset_0_1px_0_rgb(255_255_255/0.06),0_30px_80px_-30px_rgb(0_0_0/0.8)] sm:px-12 sm:py-20"
+          >
+            <div aria-hidden="true" className="pointer-events-none absolute inset-0 opacity-60 [background-image:linear-gradient(to_right,rgb(255_255_255/0.05)_1px,transparent_1px),linear-gradient(to_bottom,rgb(255_255_255/0.05)_1px,transparent_1px)] [background-size:44px_44px] mask-radial" />
+            <div aria-hidden="true" className="pointer-events-none absolute -right-24 -top-24 h-80 w-80 rounded-full bg-[#0A5CE6]/25 blur-3xl animate-aurora" />
+            <div aria-hidden="true" className="pointer-events-none absolute -bottom-32 -left-20 h-80 w-80 rounded-full bg-[#0A5CE6]/10 blur-3xl animate-aurora [animation-delay:-8s]" />
+            <div className="relative mx-auto max-w-2xl">
+              <h2 id="cta-title" className="text-balance text-3xl font-semibold tracking-[-0.02em] sm:text-5xl sm:leading-[1.05]">
+                Ready when your next program is.
               </h2>
-              <p className="text-xs sm:text-sm text-slate-500">
-                A streamlined process designed for efficiency and zero manual formatting hassle.
+              <p className="mt-4 text-pretty text-lg leading-relaxed text-[#B4B4BD]">
+                Sign in to set up a program, design your templates and start accepting applications.
               </p>
-            </div>
-
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-              <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs">
-                <div className="w-9 h-9 bg-sky-100 text-sky-700 rounded-lg flex items-center justify-center font-bold text-sm mb-4">
-                  01
-                </div>
-                <h3 className="text-sm font-bold text-slate-900 mb-1.5">Configure Setup &amp; Template</h3>
-                <p className="text-xs text-slate-600 leading-relaxed">
-                  Select your certificate template and map which Excel columns feed into student names, dates, domains, and certificate numbers.
-                </p>
-              </div>
-
-              <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs">
-                <div className="w-9 h-9 bg-sky-100 text-sky-700 rounded-lg flex items-center justify-center font-bold text-sm mb-4">
-                  02
-                </div>
-                <h3 className="text-sm font-bold text-slate-900 mb-1.5">Upload Excel &amp; Preflight</h3>
-                <p className="text-xs text-slate-600 leading-relaxed">
-                  Upload your spreadsheet to run preflight validation, check student records, and preview data before generation.
-                </p>
-              </div>
-
-              <div className="bg-white border border-slate-200 rounded-2xl p-6 shadow-xs">
-                <div className="w-9 h-9 bg-sky-100 text-sky-700 rounded-lg flex items-center justify-center font-bold text-sm mb-4">
-                  03
-                </div>
-                <h3 className="text-sm font-bold text-slate-900 mb-1.5">Generate &amp; Distribute</h3>
-                <p className="text-xs text-slate-600 leading-relaxed">
-                  Generate vector PDFs and PNG images with live QR verification codes. Download individually or as a bulk ZIP.
-                </p>
-              </div>
-            </div>
-          </div>
-        </section>
-
-        {/* ─── CALL TO ACTION ─── */}
-        <section className="py-16 border-t border-slate-200 bg-white">
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-            <div className="bg-gradient-to-r from-sky-600 via-sky-700 to-blue-800 rounded-3xl p-8 sm:p-12 text-white flex flex-col md:flex-row items-center justify-between gap-6 shadow-xl shadow-sky-600/15">
-              <div className="space-y-2 text-center md:text-left">
-                <h3 className="text-2xl sm:text-3xl font-bold tracking-tight">
-                  Ready to start issuing certificates?
-                </h3>
-                <p className="text-xs sm:text-sm text-sky-100 max-w-xl leading-relaxed">
-                  Sign in to your administrative dashboard to manage setups, upload Excel files, and issue authentic credentials.
-                </p>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-center gap-3 shrink-0">
-                <Link
-                  href="/dashboard"
-                  className="bg-white text-sky-700 hover:bg-sky-50 font-bold text-xs px-5 py-3 rounded-xl shadow-sm transition-all flex items-center gap-1.5"
-                >
-                  <Award size={16} />
-                  <span>Launch Dashboard</span>
-                  <ArrowRight size={14} />
-                </Link>
-                <Link
-                  href="/login"
-                  className="bg-sky-500/30 hover:bg-sky-500/40 text-white border border-white/20 font-semibold text-xs px-5 py-3 rounded-xl transition-all"
-                >
-                  Sign In
-                </Link>
-              </div>
+              <Link
+                href="/login"
+                className="group/btn relative mt-10 inline-flex min-h-12 items-center justify-center gap-2 overflow-hidden rounded-full bg-[#fff] px-7 text-base font-semibold text-[#0A0A0B] shadow-[0_10px_30px_-10px_rgb(0_0_0/0.5)] transition-transform duration-300 ease-apple hover:-translate-y-0.5"
+              >
+                Sign in to your workspace
+                <ArrowRight aria-hidden="true" className="h-4 w-4 transition-transform group-hover/btn:translate-x-0.5" />
+              </Link>
             </div>
           </div>
         </section>
       </main>
 
-      {/* ─── FOOTER ─── */}
-      <footer className="border-t border-slate-200 bg-white py-8 text-xs text-slate-500">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-4">
-          <div className="flex items-center gap-2">
-            <ShieldCheck size={16} className="text-sky-600 shrink-0" />
-            <span className="font-semibold text-slate-800">Onqeva</span>
-            <span>— Enterprise Multi-Tenant Certificate SaaS Platform</span>
+      <footer className="glass border-t border-slate-200/70">
+        <div className="mx-auto flex max-w-6xl flex-col gap-6 px-4 py-10 sm:flex-row sm:items-center sm:justify-between sm:px-6">
+          <div className="flex flex-col gap-2">
+            <BrandMark />
+            <p className="text-sm text-slate-500">
+              © {year} Onqeva. Student programs, offer letters and verifiable certificates.
+            </p>
           </div>
-
-          <div className="flex items-center gap-5 text-slate-500">
-            <Link href="/login" className="hover:text-slate-900 transition-colors">
-              Sign In
-            </Link>
-            <Link href="/dashboard" className="hover:text-slate-900 transition-colors">
-              Dashboard
-            </Link>
-            <span className="text-slate-400">
-              smc.onqeva.in
-            </span>
-          </div>
+          <nav aria-label="Footer">
+            <ul className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm text-slate-600">
+              {[
+                ["#features", "Features"],
+                ["#how-it-works", "How it works"],
+                ["#verify", "Verify a document"],
+              ].map(([href, label]) => (
+                <li key={href}>
+                  <a href={href} className="inline-flex min-h-11 items-center px-2 hover:text-slate-900">
+                    {label}
+                  </a>
+                </li>
+              ))}
+              <li>
+                <Link href="/login" className="inline-flex min-h-11 items-center px-2 hover:text-slate-900">
+                  Sign in
+                </Link>
+              </li>
+            </ul>
+          </nav>
         </div>
       </footer>
     </div>

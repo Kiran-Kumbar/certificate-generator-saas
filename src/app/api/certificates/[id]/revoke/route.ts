@@ -1,28 +1,28 @@
 import { NextResponse } from "next/server";
-import { dbConnect } from "@/lib/mongodb";
 import { Certificate } from "@/models";
-import jwt from "jsonwebtoken";
+import { ApiError, apiError, isValidObjectId, requireSession } from "@/lib/tenant";
 
-const JWT_SECRET = process.env.JWT_SECRET || "certificate-saas-super-secret-jwt-key";
-
+/** Revoke (or with `{ restore: true }`, re-issue) a document in the current workspace. */
 export async function POST(req: Request, { params }: { params: Promise<{ id: string }> }) {
   try {
-    await dbConnect();
-    const token = req.headers.get("cookie")?.split("token=")[1]?.split(";")[0];
-    if (!token) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-
-    const decoded = jwt.verify(token, JWT_SECRET) as { institutionId: string };
+    const session = await requireSession(req, { roles: ["super_admin", "admin", "staff"] });
     const { id } = await params;
+    if (!isValidObjectId(id)) throw new ApiError(404, "Certificate not found");
+    const body = await req.json().catch(() => ({}));
 
-    const cert = await Certificate.findOne({ _id: id, institutionId: decoded.institutionId });
-    if (!cert) return NextResponse.json({ error: "Certificate not found" }, { status: 404 });
+    const cert = await Certificate.findOneAndUpdate(
+      { _id: id, institutionId: session.institutionId },
+      { $set: { status: body.restore ? "issued" : "revoked" } },
+      { new: true }
+    );
+    if (!cert) throw new ApiError(404, "Certificate not found");
 
-    cert.status = "revoked";
-    await cert.save();
-
-    return NextResponse.json({ success: true, message: "Certificate revoked", certificate: cert });
+    return NextResponse.json({
+      success: true,
+      message: body.restore ? "Certificate restored" : "Certificate revoked",
+      certificate: cert,
+    });
   } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : "Revocation error";
-    return NextResponse.json({ error: errorMsg }, { status: 500 });
+    return apiError(err, "Revocation error");
   }
 }

@@ -1,10 +1,13 @@
 "use client";
 
 import { useState, useEffect } from "react";
+import { cachedFetch, isCached, peekJSON } from "@/lib/client-cache";
 import { FileText, Plus, Check, Play, Trash2, Edit3, Eye } from "lucide-react";
 import { useToast } from "@/components/ui/toast";
 import { Skeleton } from "@/components/ui/skeleton";
 import { EmptyState } from "@/components/ui/empty-state";
+import { SearchableSelect } from "@/components/ui/searchable-select";
+import { Portal, useConfirm } from "@/components/ui/kit";
 
 interface Template {
   _id: string;
@@ -21,9 +24,14 @@ interface CertificateSetup {
 
 export default function SetupsPage() {
   const { success, error, info } = useToast();
-  const [setups, setSetups] = useState<CertificateSetup[]>([]);
-  const [templates, setTemplates] = useState<Template[]>([]);
-  const [loadingData, setLoadingData] = useState(true);
+  const [askConfirm, confirmDialog] = useConfirm();
+  const [setups, setSetups] = useState<CertificateSetup[]>(
+    () => peekJSON<{ setups?: CertificateSetup[] }>("/api/setups")?.setups ?? []
+  );
+  const [templates, setTemplates] = useState<Template[]>(
+    () => peekJSON<{ templates?: Template[] }>("/api/templates")?.templates ?? []
+  );
+  const [loadingData, setLoadingData] = useState(() => !isCached("/api/setups", "/api/templates"));
 
   // Form State
   const [name, setName] = useState("");
@@ -32,9 +40,9 @@ export default function SetupsPage() {
   const [creating, setCreating] = useState(false);
 
   const fetchData = async () => {
-    setLoadingData(true);
+    setLoadingData(!isCached("/api/setups", "/api/templates"));
     try {
-      const [setupsRes, tmplRes] = await Promise.all([fetch("/api/setups"), fetch("/api/templates")]);
+      const [setupsRes, tmplRes] = await Promise.all([cachedFetch("/api/setups"), cachedFetch("/api/templates")]);
       const setupsData = await setupsRes.json();
       const tmplData = await tmplRes.json();
 
@@ -126,7 +134,13 @@ export default function SetupsPage() {
   };
 
   const handleDeleteSetup = async (id: string) => {
-    if (!confirm("Are you sure you want to delete this program setup?")) return;
+    const ok = await askConfirm({
+      title: "Delete this setup?",
+      message: "Issued certificates stay valid, but you won't be able to issue new ones from this setup.",
+      confirmLabel: "Delete",
+      tone: "danger",
+    });
+    if (!ok) return;
     try {
       const res = await fetch(`/api/setups?id=${id}`, { method: "DELETE" });
       if (res.ok) {
@@ -178,18 +192,15 @@ export default function SetupsPage() {
 
             <div>
               <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-2">Select Visual Template</label>
-              <select
+              <SearchableSelect
                 value={templateId}
-                onChange={(e) => setTemplateId(e.target.value)}
+                onChange={setTemplateId}
                 required
-                className="w-full bg-white border border-slate-300 text-slate-900 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
-              >
-                {templates.map((tmpl) => (
-                  <option key={tmpl._id} value={tmpl._id}>
-                    {tmpl.name}
-                  </option>
-                ))}
-              </select>
+                aria-label="Visual template"
+                placeholder="Select a template"
+                searchPlaceholder="Search templates…"
+                options={templates.map((tmpl) => ({ value: tmpl._id, label: tmpl.name }))}
+              />
             </div>
 
             <div>
@@ -289,8 +300,8 @@ export default function SetupsPage() {
 
       {/* View Details Modal */}
       {viewingSetup && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm flex items-center justify-center p-4 z-50">
-          <div className="bg-white border border-slate-200 rounded-2xl max-w-lg w-full p-6 space-y-4 shadow-2xl">
+        <Portal><div className="fixed inset-0 bg-slate-950/45 backdrop-blur-md animate-backdrop-in dark:bg-black/60 flex items-center justify-center p-4 z-50">
+          <div className="bg-white border border-slate-200 rounded-[20px] max-w-lg w-full p-6 space-y-4 shadow-2xl animate-window-in ring-1 ring-black/5 dark:ring-[#fff]/10">
             <div className="flex items-center justify-between border-b border-slate-200 pb-3">
               <h3 className="text-lg font-bold text-slate-900">{viewingSetup.name}</h3>
               <button onClick={() => setViewingSetup(null)} className="text-slate-400 hover:text-slate-700 text-sm">
@@ -341,8 +352,9 @@ export default function SetupsPage() {
               </button>
             </div>
           </div>
-        </div>
+        </div></Portal>
       )}
+      {confirmDialog}
     </div>
   );
 }

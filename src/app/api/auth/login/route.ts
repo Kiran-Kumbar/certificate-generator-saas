@@ -1,79 +1,84 @@
 import { NextResponse } from "next/server";
-import { dbConnect } from "@/lib/mongodb";
-import { User, Institution } from "@/models";
 import bcrypt from "bcryptjs";
-import jwt from "jsonwebtoken";
+import { dbConnect } from "@/lib/mongodb";
+import { Institution, User } from "@/models";
+import { setActAsCookie, setSessionCookie, signSessionToken } from "@/lib/auth";
+import { demoteTenantSuperAdmin } from "@/lib/tenant";
 
-const JWT_SECRET = process.env.JWT_SECRET || "certificate-saas-super-secret-jwt-key";
+/**
+ * First-run bootstrap: when no super admin exists yet and SUPER_ADMIN_EMAIL /
+ * SUPER_ADMIN_PASSWORD are configured, signing in with exactly those creates the
+ * platform owner account. Nothing is hardcoded.
+ */
+async function maybeBootstrapSuperAdmin(email: string, password: string) {
+  const envEmail = process.env.SUPER_ADMIN_EMAIL?.trim().toLowerCase();
+  const envPassword = process.env.SUPER_ADMIN_PASSWORD;
+  if (!envEmail || !envPassword || envPassword.length < 8) return null;
+  if (email !== envEmail || password !== envPassword) return null;
+  // Only a super admin with no tenant counts as the platform owner.
+  if (await User.exists({ role: "super_admin", institutionId: null })) return null;
+
+  const existing = await User.findOne({ email });
+  if (existing) {
+    existing.role = "super_admin";
+    existing.passwordHash = await bcrypt.hash(password, 10);
+    existing.status = "active";
+    await existing.save();
+    return existing;
+  }
+  return User.create({
+    name: "Platform Owner",
+    email,
+    passwordHash: await bcrypt.hash(password, 10),
+    role: "super_admin",
+    status: "active",
+  });
+}
 
 export async function POST(req: Request) {
   try {
     await dbConnect();
-    const { email, password } = await req.json();
+    const body = await req.json().catch(() => ({}));
+    const email = String(body.email || "").trim().toLowerCase();
+    const password = String(body.password || "");
 
     if (!email || !password) {
       return NextResponse.json({ error: "Email and password are required" }, { status: 400 });
     }
 
     let user = await User.findOne({ email });
+    if (!user) user = await maybeBootstrapSuperAdmin(email, password);
 
-    const defaultEmail = process.env.SUPER_ADMIN_EMAIL || "admin@softmusk.com";
-    const defaultPassword = process.env.SUPER_ADMIN_PASSWORD || "admin123";
-
-    // Seed default Institution and Admin for immediate initial setup/login testing if DB is empty
-    const isSeedAttempt =
-      (!user) &&
-      ((email === "admin@example.com" && password === "admin123") ||
-       (email === "admin@softmusk.com" && password === "admin123") ||
-       (email === defaultEmail && password === defaultPassword));
-
-    if (isSeedAttempt) {
-      let inst = await Institution.findOne();
-      if (!inst) {
-        inst = await Institution.create({
-          name: "Softmusk Info Pvt. Ltd.",
-          code: "SM",
-          email: email,
-          certificatePrefix: "SM",
-        });
-      }
-
-      const passwordHash = await bcrypt.hash(password, 10);
-      user = await User.create({
-        institutionId: inst._id,
-        name: "Softmusk Admin",
-        email: email,
-        passwordHash,
-        role: "super_admin",
-      });
-    }
-
-    // Ensure existing demo admin account has super_admin role if returning
-    if (user && (user.email === "admin@example.com" || user.email === "admin@softmusk.com" || user.email === defaultEmail) && user.role !== "super_admin") {
-      user.role = "super_admin";
-      await user.save();
-    }
-
+    const invalid = NextResponse.json({ error: "Incorrect email or password" }, { status: 401 });
     if (!user) {
-      return NextResponse.json({ error: "Invalid credentials" }, { status: 401 });
+      await bcrypt.compare(password, "$2a$10$CwTycUXWue0Thq9StjUM0uJ8.FMxvQZ5r5Jmhs9DCSDrUm0Ra9rRe");
+      return invalid;
+    }
+    if (!(await bcrypt.compare(password, user.passwordHash))) return invalid;
+
+    if (user.status !== "active") {
+      return NextResponse.json({ error: "This account is suspended. Contact your administrator." }, { status: 403 });
     }
 
-    const isMatch = await bcrypt.compare(password, user.passwordHash);
-    if (!isMatch) {
-      return NextResponse.json({ error: "Invalid credentials" }, { status: 401 });
+    await demoteTenantSuperAdmin(user);
+
+    if (user.role !== "super_admin") {
+      const inst = user.institutionId ? await Institution.findById(user.institutionId) : null;
+      if (!inst) {
+        return NextResponse.json({ error: "Your account is not linked to an institution." }, { status: 403 });
+      }
+      if (inst.status !== "active") {
+        return NextResponse.json({ error: "This institution's workspace is suspended. Contact support." }, { status: 403 });
+      }
     }
 
-    const token = jwt.sign(
-      {
-        userId: user._id,
-        institutionId: user.institutionId,
-        role: user.role,
-        name: user.name,
-        email: user.email,
-      },
-      JWT_SECRET,
-      { expiresIn: "7d" }
-    );
+    const token = signSessionToken({
+      userId: String(user._id),
+      institutionId: user.institutionId ? String(user.institutionId) : "",
+      role: user.role,
+      name: user.name,
+      email: user.email,
+    });
 
     const response = NextResponse.json({
       success: true,
@@ -84,18 +89,13 @@ export async function POST(req: Request) {
         role: user.role,
         institutionId: user.institutionId,
       },
+      redirectTo: user.role === "super_admin" && !user.institutionId ? "/super-admin" : "/dashboard",
     });
-
-    response.cookies.set("token", token, {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === "production",
-      maxAge: 7 * 24 * 60 * 60,
-      path: "/",
-    });
-
+    setSessionCookie(response, token);
+    setActAsCookie(response, null);
     return response;
   } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : "Authentication error";
-    return NextResponse.json({ error: errorMsg }, { status: 500 });
+    console.error("Login error", err);
+    return NextResponse.json({ error: "Could not sign in. Please try again." }, { status: 500 });
   }
 }

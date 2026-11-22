@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
 import { PDFDocument } from "pdf-lib";
-import { dbConnect } from "@/lib/mongodb";
-import { CertificateSetup, Template, User } from "@/models";
+import { CertificateSetup, Template } from "@/models";
 import {
   embedStandardFonts,
   formatStudentNameWithSalutation,
@@ -11,7 +10,7 @@ import {
 import { normalizeRecipientData } from "@/lib/recipient-data";
 import { extractVariableKeys } from "@/lib/rich-text";
 import { CertificateElement } from "@/types/template";
-import { verifyAuthToken } from "@/lib/auth";
+import { apiError, isValidObjectId, requireSession } from "@/lib/tenant";
 
 type RowStatus = "ready" | "wrapped" | "font_reduced" | "overflow_error";
 
@@ -19,37 +18,27 @@ const STATUS_RANK: Record<RowStatus, number> = { ready: 0, wrapped: 1, font_redu
 
 export async function POST(req: Request) {
   try {
-    await dbConnect();
-    const auth = verifyAuthToken(req);
-    if (!auth) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    const session = await requireSession(req, { roles: ["super_admin", "admin", "staff"] });
+    const institutionId = session.institutionId;
 
-    let user = await User.findById(auth.userId);
-    if (!user && auth.email) {
-      user = await User.findOne({ email: auth.email });
-    }
-    if (!user) {
-      user = await User.findOne();
-    }
-    if (!user || !user.institutionId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const institutionId = (user.institutionId as any)?._id || user.institutionId;
-
-    const { setupId, rows } = await req.json();
-    if (!setupId || !rows || !Array.isArray(rows)) {
+    const { setupId, rows } = await req.json().catch(() => ({}));
+    if (!isValidObjectId(setupId) || !Array.isArray(rows)) {
       return NextResponse.json({ error: "setupId and rows array required" }, { status: 400 });
     }
+    if (rows.length > 5000) {
+      return NextResponse.json({ error: "Upload at most 5,000 rows at a time" }, { status: 413 });
+    }
 
-    const setup = await CertificateSetup.findById(setupId);
+    const setup = await CertificateSetup.findOne({ _id: setupId, institutionId });
     if (!setup) return NextResponse.json({ error: "Setup not found" }, { status: 404 });
 
-    let template = await Template.findById(setup.templateId);
+    const template = await Template.findOne({ _id: setup.templateId, institutionId });
     if (!template) {
-      template = await Template.findOne({ institutionId }).sort({ createdAt: -1 });
-      if (template) {
-        await CertificateSetup.updateOne({ _id: setup._id }, { $set: { templateId: template._id } });
-      }
+      return NextResponse.json(
+        { error: "This program's template is missing. Pick a template for it on the Programs page." },
+        { status: 404 }
+      );
     }
-    if (!template) return NextResponse.json({ error: "Template not found" }, { status: 404 });
 
     const elements = ((template.elements || []) as CertificateElement[]).filter(
       (el) => !el.hidden && (el.type === "text" || el.type === "variable")
@@ -134,7 +123,6 @@ export async function POST(req: Request) {
 
     return NextResponse.json({ success: true, summary, rows: rowResults });
   } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : "Preflight check failed";
-    return NextResponse.json({ error: errorMsg }, { status: 500 });
+    return apiError(err, "Preflight check failed");
   }
 }

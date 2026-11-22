@@ -1,65 +1,51 @@
 import { NextResponse } from "next/server";
-import { dbConnect } from "@/lib/mongodb";
-import { CertificateBatch, Certificate, User } from "@/models";
-import { verifyAuthToken } from "@/lib/auth";
+import { CertificateBatch, Certificate, CertificateSetup } from "@/models";
+import { ApiError, apiError, isValidObjectId, requireSession } from "@/lib/tenant";
 
-async function resolveUser(req: Request) {
-  const auth = verifyAuthToken(req);
-  if (!auth) return null;
-  let user = await User.findById(auth.userId);
-  if (!user && auth.email) user = await User.findOne({ email: auth.email });
-  if (!user) user = await User.findOne();
-  if (!user || !user.institutionId) return null;
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const institutionId = (user.institutionId as any)?._id || user.institutionId;
-  return { user, institutionId };
-}
+const ROLES = { roles: ["super_admin", "admin", "staff"] as ("super_admin" | "admin" | "staff")[] };
 
 export async function POST(req: Request) {
   try {
-    await dbConnect();
-    const ctx = await resolveUser(req);
-    if (!ctx) return NextResponse.json({ error: "Session expired. Please log in again." }, { status: 401 });
+    const session = await requireSession(req, ROLES);
+    const { setupId, name, total } = await req.json().catch(() => ({}));
 
-    const { setupId, name, total } = await req.json();
-
-    if (!setupId || !name || !total) {
-      return NextResponse.json({ error: "setupId, name, and total are required" }, { status: 400 });
+    const totalNum = Math.floor(Number(total));
+    if (!isValidObjectId(setupId) || !name || !Number.isFinite(totalNum) || totalNum <= 0) {
+      throw new ApiError(400, "setupId, name, and total are required");
     }
+    const setupExists = await CertificateSetup.exists({ _id: setupId, institutionId: session.institutionId });
+    if (!setupExists) throw new ApiError(404, "Setup not found");
 
     const batch = await CertificateBatch.create({
-      institutionId: ctx.institutionId,
+      institutionId: session.institutionId,
       setupId,
       name: String(name).slice(0, 200),
-      total,
+      total: Math.min(totalNum, 100000),
       processed: 0,
       successful: 0,
       failed: 0,
       status: "processing",
-      createdBy: ctx.user._id,
+      createdBy: session.userId,
     });
 
     return NextResponse.json({ success: true, batch });
   } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : "Batch creation error";
-    return NextResponse.json({ error: errorMsg }, { status: 500 });
+    return apiError(err, "Batch creation error");
   }
 }
 
 /** List Excel upload batches with the live number of certificates in each. */
 export async function GET(req: Request) {
   try {
-    await dbConnect();
-    const ctx = await resolveUser(req);
-    if (!ctx) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    const session = await requireSession(req, ROLES);
 
-    const batches = await CertificateBatch.find({ institutionId: ctx.institutionId })
+    const batches = await CertificateBatch.find({ institutionId: session.institutionId })
       .select("name total processed successful failed status setupId createdAt")
       .sort({ createdAt: -1 })
       .lean();
 
     const counts = await Certificate.aggregate([
-      { $match: { institutionId: ctx.institutionId, batchId: { $exists: true, $ne: null } } },
+      { $match: { institutionId: session.institutionId, batchId: { $exists: true, $ne: null } } },
       { $group: { _id: "$batchId", count: { $sum: 1 } } },
     ]);
     const countMap = new Map(counts.map((c) => [String(c._id), c.count as number]));
@@ -69,24 +55,20 @@ export async function GET(req: Request) {
       batches: batches.map((b) => ({ ...b, certificateCount: countMap.get(String(b._id)) || 0 })),
     });
   } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : "Fetch batches error";
-    return NextResponse.json({ error: errorMsg }, { status: 500 });
+    return apiError(err, "Fetch batches error");
   }
 }
 
 /** Mark a batch finished (called by the client after the last row). */
 export async function PATCH(req: Request) {
   try {
-    await dbConnect();
-    const ctx = await resolveUser(req);
-    if (!ctx) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-
-    const { batchId, failed } = await req.json();
-    if (!batchId) return NextResponse.json({ error: "batchId is required" }, { status: 400 });
+    const session = await requireSession(req, ROLES);
+    const { batchId, failed } = await req.json().catch(() => ({}));
+    if (!isValidObjectId(batchId)) throw new ApiError(400, "batchId is required");
 
     const failedCount = Math.max(0, Number(failed) || 0);
     const batch = await CertificateBatch.findOneAndUpdate(
-      { _id: batchId, institutionId: ctx.institutionId },
+      { _id: batchId, institutionId: session.institutionId },
       {
         $set: {
           failed: failedCount,
@@ -95,10 +77,9 @@ export async function PATCH(req: Request) {
       },
       { new: true }
     );
-    if (!batch) return NextResponse.json({ error: "Batch not found" }, { status: 404 });
+    if (!batch) throw new ApiError(404, "Batch not found");
     return NextResponse.json({ success: true, batch });
   } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : "Batch update error";
-    return NextResponse.json({ error: errorMsg }, { status: 500 });
+    return apiError(err, "Batch update error");
   }
 }

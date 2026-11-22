@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from "react";
+import { cachedFetch } from "@/lib/client-cache";
 import {
   FolderKanban,
   Save,
@@ -52,6 +53,16 @@ import {
   Scissors,
   Check,
   EyeOff,
+  Keyboard,
+  Shapes,
+  PenTool,
+  BringToFront,
+  SendToBack,
+  ClipboardPaste,
+  Magnet,
+  Scan,
+  MousePointer2,
+  PanelLeftClose,
 } from "lucide-react";
 import {
   CertificateElement,
@@ -62,6 +73,31 @@ import { elementBaseStyle, resolveElementMarkup } from "@/lib/element-markup";
 import { formatCertificateDate } from "@/lib/format-date";
 import { RichTextView } from "@/components/editor/RichTextView";
 import { EditorVariable, RichTextEditor, RichTextEditorHandle } from "@/components/editor/RichTextEditor";
+import { ContextMenu } from "@/components/editor/ContextMenu";
+import { ShortcutsSheet } from "@/components/editor/ShortcutsSheet";
+import {
+  type Box as SnapBox,
+  type Guide,
+  type ResizeHandle,
+  clampMove,
+  clampResize,
+  computeGuides,
+  resizeBox,
+  snapMove,
+  snapResize,
+} from "@/components/editor/snapping";
+import { Portal } from "@/components/ui/kit";
+import { SearchableSelect } from "@/components/ui/searchable-select";
+
+type StudioTabId = "elements" | "lines" | "shapes" | "assets" | "layers";
+const STUDIO_TABS: { id: StudioTabId; label: string; Icon: typeof Type }[] = [
+  { id: "elements", label: "Fields", Icon: Type },
+  { id: "lines", label: "Lines", Icon: Minus },
+  { id: "shapes", label: "Elements", Icon: Shapes },
+  { id: "assets", label: "Uploads", Icon: PenTool },
+  { id: "layers", label: "Layers", Icon: Layers },
+];
+const clampZoom = (z: number) => Math.min(4, Math.max(0.1, z));
 
 interface Template {
   _id: string;
@@ -70,6 +106,7 @@ interface Template {
   elements: CertificateElement[];
   width: number;
   height: number;
+  kind?: "certificate" | "offer_letter";
 }
 
 interface Asset {
@@ -325,6 +362,13 @@ const FONT_FAMILIES = [
   { label: "Great Vibes (Script / Signature)", value: "Great Vibes" },
 ];
 
+/** Font list for the picker; keeps a template's custom font selectable even if it isn't a preset. */
+function fontOptionsFor(current: string) {
+  const opts = FONT_FAMILIES.map((f) => ({ value: f.value, label: f.label }));
+  if (current && !opts.some((o) => o.value === current)) opts.unshift({ value: current, label: `${current} (template font)` });
+  return opts;
+}
+
 export default function TemplateEditorPage() {
   const [templates, setTemplates] = useState<Template[]>([]);
   const [assets, setAssets] = useState<Asset[]>([]);
@@ -341,13 +385,21 @@ export default function TemplateEditorPage() {
   const [toast, setToast] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [showUploadModal, setShowUploadModal] = useState(false);
+  const [newKind, setNewKind] = useState<"certificate" | "offer_letter">("certificate");
 
   // Studio Interactive Canvas State
-  const [zoom, setZoom] = useState<number>(1.0);
+  const [zoomSetting, setZoomSetting] = useState<"fit" | number>("fit");
+  const [viewportSize, setViewportSize] = useState({ w: 0, h: 0 });
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const [panelOpen, setPanelOpen] = useState(true);
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null);
+  const [showShortcuts, setShowShortcuts] = useState(false);
+  const [clipboard, setClipboard] = useState<CertificateElement | null>(null);
+  const movedRef = useRef(false);
+  const dragStartRef = useRef({ x: 0, y: 0 });
   const [showGrid, setShowGrid] = useState(false);
   const [snapToCenter, setSnapToCenter] = useState(true);
-  const [activeGuideX, setActiveGuideX] = useState<number | null>(null);
-  const [activeGuideY, setActiveGuideY] = useState<number | null>(null);
+  const [guides, setGuides] = useState<Guide[]>([]);
   const [previewMode, setPreviewMode] = useState(false);
   const [sampleStudentIdx, setSampleStudentIdx] = useState(0);
 
@@ -379,6 +431,15 @@ export default function TemplateEditorPage() {
   const [tmplHeight, setTmplHeight] = useState<number>(841.89);
 
   const canvasRef = useRef<HTMLDivElement>(null);
+
+  // Zoom: "fit" follows the visible stage, numbers are explicit levels
+  const isPortrait = tmplWidth < tmplHeight;
+  const fitZoom =
+    viewportSize.w > 0
+      ? clampZoom(Math.min((viewportSize.w - 112) / tmplWidth, (viewportSize.h - 184) / tmplHeight))
+      : 1;
+  const zoom = zoomSetting === "fit" ? fitZoom : zoomSetting;
+  const setZoom = (z: number) => setZoomSetting(clampZoom(z));
 
   const showToast = (msg: string) => {
     setToast(msg);
@@ -511,7 +572,7 @@ export default function TemplateEditorPage() {
 
   const fetchData = async () => {
     try {
-      const [tmplRes, assetRes] = await Promise.all([fetch("/api/templates"), fetch("/api/assets")]);
+      const [tmplRes, assetRes] = await Promise.all([cachedFetch("/api/templates"), cachedFetch("/api/assets")]);
       const tmplData = await tmplRes.json();
       const assetData = await assetRes.json();
 
@@ -544,6 +605,7 @@ export default function TemplateEditorPage() {
   }, []);
 
   const loadTemplateIntoEditor = (tmpl: Template) => {
+    setZoomSetting("fit");
     setActiveTemplate(tmpl);
     setName(tmpl.name);
     const initialEls = tmpl.elements || [];
@@ -612,6 +674,7 @@ export default function TemplateEditorPage() {
       formData.append("elements", JSON.stringify(elements));
       formData.append("width", String(tmplWidth));
       formData.append("height", String(tmplHeight));
+      formData.append("kind", newKind);
       if (previewUrl) formData.append("previewUrl", previewUrl);
 
       const res = await fetch("/api/templates", {
@@ -628,7 +691,7 @@ export default function TemplateEditorPage() {
       setActiveTemplate(data.template);
       setShowUploadModal(false);
       await fetchData();
-      showToast("New Certificate Template created successfully!");
+      showToast(newKind === "offer_letter" ? "Offer letter template created" : "Certificate template created");
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : "Error creating template");
     } finally {
@@ -807,6 +870,78 @@ export default function TemplateEditorPage() {
     showToast(selectedEl.hidden ? "Element visible" : "Element hidden");
   };
 
+  const bringElementToFront = () => {
+    if (!selectedElementId) return;
+    const idx = elements.findIndex((el) => el.id === selectedElementId);
+    if (idx < 0 || idx === elements.length - 1) return;
+    const copy = [...elements];
+    const [item] = copy.splice(idx, 1);
+    copy.push(item);
+    setElements(copy);
+    pushHistory(copy);
+  };
+
+  const sendElementToBack = () => {
+    if (!selectedElementId) return;
+    const idx = elements.findIndex((el) => el.id === selectedElementId);
+    if (idx <= 0) return;
+    const copy = [...elements];
+    const [item] = copy.splice(idx, 1);
+    copy.unshift(item);
+    setElements(copy);
+    pushHistory(copy);
+  };
+
+  const copySelectedElement = () => {
+    if (!selectedEl) return;
+    setClipboard(structuredClone(selectedEl));
+    showToast("Copied");
+  };
+
+  const cutSelectedElement = () => {
+    if (!selectedEl) return;
+    setClipboard(structuredClone(selectedEl));
+    deleteSelectedElement();
+  };
+
+  const pasteElement = () => {
+    if (!clipboard) return;
+    const base = structuredClone(clipboard);
+    const clone: CertificateElement = {
+      ...base,
+      id: "el_" + Date.now(),
+      locked: false,
+      position: {
+        ...base.position,
+        x: Math.max(0, Math.min(tmplWidth - base.position.width, base.position.x + 15)),
+        y: Math.max(0, Math.min(tmplHeight - base.position.height, base.position.y + 15)),
+      },
+    };
+    const updated = [...elements, clone];
+    setElements(updated);
+    pushHistory(updated);
+    setSelectedElementId(clone.id);
+    setClipboard(clone); // repeated pastes cascade
+    showToast("Pasted");
+  };
+
+  const cycleSelection = (dir: 1 | -1) => {
+    const list = elements.filter((el) => !el.hidden);
+    if (!list.length) return;
+    const i = list.findIndex((el) => el.id === selectedElementId);
+    const next = i < 0 ? (dir === 1 ? 0 : list.length - 1) : (i + dir + list.length) % list.length;
+    setSelectedElementId(list[next].id);
+  };
+
+  const openStudioTab = (id: StudioTabId) => {
+    if (panelOpen && activeSidebarTab === id) {
+      setPanelOpen(false);
+    } else {
+      setActiveSidebarTab(id);
+      setPanelOpen(true);
+    }
+  };
+
   // Keyboard Shortcuts
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -817,7 +952,7 @@ export default function TemplateEditorPage() {
         active?.tagName === "SELECT" ||
         !!active?.isContentEditable;
 
-      if ((e.ctrlKey || e.metaKey) && e.key === "s") {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
         handleSaveExistingTemplate();
         return;
@@ -834,13 +969,13 @@ export default function TemplateEditorPage() {
         return;
       }
 
-      if ((e.ctrlKey || e.metaKey) && e.key === "z") {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
         e.preventDefault();
         if (e.shiftKey) handleRedo();
         else handleUndo();
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && e.key === "y") {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "y") {
         e.preventDefault();
         handleRedo();
         return;
@@ -850,9 +985,78 @@ export default function TemplateEditorPage() {
         handleSaveExistingTemplate();
         return;
       }
-      if ((e.ctrlKey || e.metaKey) && e.key === "d") {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "d") {
         e.preventDefault();
         duplicateSelectedElement();
+        return;
+      }
+
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+      if (mod && key === "c" && selectedEl) {
+        e.preventDefault();
+        copySelectedElement();
+        return;
+      }
+      if (mod && key === "x" && selectedEl) {
+        e.preventDefault();
+        cutSelectedElement();
+        return;
+      }
+      if (mod && key === "v" && clipboard) {
+        e.preventDefault();
+        pasteElement();
+        return;
+      }
+      if (mod && (e.code === "BracketRight" || e.key === "]" || e.key === "}")) {
+        e.preventDefault();
+        if (e.shiftKey) bringElementToFront();
+        else bringElementForward();
+        return;
+      }
+      if (mod && (e.code === "BracketLeft" || e.key === "[" || e.key === "{")) {
+        e.preventDefault();
+        if (e.shiftKey) sendElementToBack();
+        else sendElementBackward();
+        return;
+      }
+      if (mod && e.shiftKey && key === "l") {
+        e.preventDefault();
+        toggleElementLock();
+        return;
+      }
+      if (mod && (e.key === "=" || e.key === "+")) {
+        e.preventDefault();
+        setZoom(zoom * 1.2);
+        return;
+      }
+      if (mod && (e.key === "-" || e.key === "_")) {
+        e.preventDefault();
+        setZoom(zoom / 1.2);
+        return;
+      }
+      if (mod && e.key === "0") {
+        e.preventDefault();
+        setZoomSetting("fit");
+        return;
+      }
+      if (mod && e.key === "1") {
+        e.preventDefault();
+        setZoom(1);
+        return;
+      }
+      if (!mod && e.key === "?") {
+        e.preventDefault();
+        setShowShortcuts(true);
+        return;
+      }
+      if (e.key === "Tab" && !mod && (!active || active === document.body) && elements.length > 0) {
+        e.preventDefault();
+        cycleSelection(e.shiftKey ? -1 : 1);
+        return;
+      }
+      if (e.key === "Escape" && selectedEl) {
+        setSelectedElementId(null);
         return;
       }
 
@@ -898,12 +1102,57 @@ export default function TemplateEditorPage() {
   });
 
   // Proportional Display Calculation
-  const isPortrait = tmplWidth < tmplHeight;
-  const baseCanvasWidth = isPortrait ? 420 : 600;
-  const canvasWidth = Math.round(baseCanvasWidth * zoom);
+  const canvasWidth = Math.round(tmplWidth * zoom);
   const canvasHeight = Math.round(canvasWidth * (tmplHeight / tmplWidth));
   const scale = canvasWidth / tmplWidth;
   const invScale = tmplWidth / canvasWidth;
+
+  // Track the visible stage size (drives "Fit" zoom)
+  useEffect(() => {
+    const node = viewportRef.current;
+    if (!node) return;
+    const ro = new ResizeObserver(([entry]) => {
+      const r = entry.contentRect;
+      setViewportSize({ w: r.width, h: r.height });
+    });
+    ro.observe(node);
+    return () => ro.disconnect();
+  }, []);
+
+  // Ctrl / Cmd + wheel (and trackpad pinch) zooms the canvas
+  const zoomRef = useRef(zoom);
+  useEffect(() => {
+    zoomRef.current = zoom;
+  });
+  useEffect(() => {
+    const node = viewportRef.current;
+    if (!node) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      setZoomSetting(clampZoom(zoomRef.current * Math.exp(-e.deltaY * 0.0015)));
+    };
+    node.addEventListener("wheel", onWheel, { passive: false });
+    return () => node.removeEventListener("wheel", onWheel);
+  }, []);
+
+  const snapTargetsFor = (id: string): SnapBox[] =>
+    elements.filter((o) => o.id !== id && !o.hidden).map((o) => o.position);
+
+  const endPointerGesture = () => {
+    if ((isDragging || isResizing) && movedRef.current) {
+      if (historyTimer.current) {
+        clearTimeout(historyTimer.current);
+        historyTimer.current = null;
+      }
+      pushHistory(elements);
+    }
+    movedRef.current = false;
+    setIsDragging(false);
+    setIsResizing(false);
+    setResizeHandle(null);
+    setGuides([]);
+  };
 
   const currentBgUrl = previewUrl || activeTemplate?.backgroundUrl;
   const currentStudent = SAMPLE_STUDENTS[sampleStudentIdx];
@@ -916,7 +1165,7 @@ export default function TemplateEditorPage() {
   );
 
   return (
-    <div className="space-y-4">
+    <div className="studio-root -m-4 sm:-m-6 md:-m-8 flex h-[calc(100dvh-3.5rem)] md:h-[calc(100dvh-3.5rem-18px)] min-h-[560px] flex-col overflow-hidden">
       {/* Toast Notification */}
       {toast && (
         <div className="fixed bottom-6 right-6 bg-slate-900 border border-slate-700 text-white px-4 py-2.5 rounded-xl shadow-2xl text-xs font-semibold z-50 flex items-center gap-2 animate-in fade-in slide-in-from-bottom-2">
@@ -926,17 +1175,17 @@ export default function TemplateEditorPage() {
       )}
 
       {/* Top Application Header Bar */}
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 bg-white border border-slate-200/90 px-5 py-3.5 rounded-2xl shadow-xs">
-        <div className="flex items-center gap-3 flex-wrap">
+      <div className="relative z-30 flex h-14 shrink-0 items-center justify-between gap-3 overflow-x-auto border-b border-slate-200/70 bg-white/85 px-3 backdrop-blur-xl sm:px-4">
+        <div className="flex min-w-0 items-center gap-3">
           <div className="flex items-center gap-2">
-            <h1 className="text-lg font-bold text-slate-900 tracking-tight flex items-center gap-2">
-              <span className="w-7 h-7 rounded-lg bg-sky-50 text-sky-600 border border-sky-200 flex items-center justify-center text-xs font-black">
-                SM
+            <h1 className="flex shrink-0 items-center gap-2 text-[15px] font-semibold tracking-tight text-slate-900">
+              <span className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-gradient-to-br from-sky-500 via-indigo-500 to-violet-500 text-white shadow-[0_8px_20px_-8px_rgb(99_102_241/0.7)]">
+                <Sparkles size={15} />
               </span>
-              <span>Design Studio</span>
+              <span className="hidden md:inline">Design Studio</span>
             </h1>
             <span
-              className={`text-[10px] font-semibold uppercase px-2 py-0.5 rounded-full ${
+              className={`hidden 2xl:inline-flex text-[10px] font-semibold uppercase px-2 py-0.5 rounded-full ${
                 isPortrait
                   ? "bg-sky-50 text-sky-700 border border-sky-200"
                   : "bg-emerald-50 text-emerald-700 border border-emerald-200"
@@ -949,23 +1198,24 @@ export default function TemplateEditorPage() {
           <div className="h-5 w-px bg-slate-200 hidden sm:block" />
 
           {/* Template Switcher */}
-          <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 px-2.5 py-1 rounded-lg text-xs">
-            <Layers size={13} className="text-slate-500" />
-            <select
-              value={activeTemplate?._id || ""}
-              onChange={(e) => {
-                const found = templates.find((t) => t._id === e.target.value);
-                if (found) loadTemplateIntoEditor(found);
-              }}
-              className="bg-transparent text-xs text-slate-800 font-medium focus:outline-none cursor-pointer pr-1"
-            >
-              {templates.map((t) => (
-                <option key={t._id} value={t._id}>
-                  {t.name}
-                </option>
-              ))}
-            </select>
-          </div>
+          <SearchableSelect
+            size="sm"
+            searchable
+            aria-label="Open template"
+            value={activeTemplate?._id || ""}
+            onChange={(v) => {
+              const found = templates.find((t) => t._id === v);
+              if (found) loadTemplateIntoEditor(found);
+            }}
+            placeholder="Choose a template"
+            searchPlaceholder="Search templates…"
+            className="w-44 xl:w-56"
+            options={templates.map((t) => ({
+              value: t._id,
+              label: t.name,
+              group: t.kind === "offer_letter" ? "Offer letters" : "Certificates",
+            }))}
+          />
 
           {/* Template Name Input */}
           <input
@@ -973,11 +1223,11 @@ export default function TemplateEditorPage() {
             value={name}
             onChange={(e) => setName(e.target.value)}
             placeholder="Template Title..."
-            className="text-xs font-semibold text-slate-800 bg-transparent border-b border-transparent hover:border-slate-300 focus:border-sky-500 focus:outline-none px-1 py-0.5 max-w-xs"
+            className="text-xs font-semibold text-slate-800 bg-transparent border-b border-transparent hover:border-slate-300 focus:border-sky-500 focus:outline-none px-1 py-0.5 w-40 xl:w-56 min-w-0"
           />
         </div>
 
-        <div className="flex items-center gap-2 flex-wrap justify-end">
+        <div className="flex shrink-0 items-center gap-2">
           {/* Undo / Redo */}
           <div className="flex items-center bg-slate-50 border border-slate-200 rounded-lg p-0.5 shadow-2xs">
             <button
@@ -1005,7 +1255,7 @@ export default function TemplateEditorPage() {
             className="bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200/90 px-2.5 py-1.5 rounded-lg text-xs font-medium transition-all flex items-center gap-1.5 shadow-2xs"
           >
             <Wand2 size={13} className="text-amber-600" />
-            <span>Auto Layout</span>
+            <span className="hidden xl:inline">Auto Layout</span>
           </button>
 
           {/* Preview Mode with Student Switcher */}
@@ -1057,7 +1307,16 @@ export default function TemplateEditorPage() {
             className="bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all flex items-center gap-1.5 shadow-2xs"
           >
             <Upload size={13} className="text-sky-600" />
-            <span>Upload Background</span>
+            <span className="hidden 2xl:inline">Upload Background</span>
+          </button>
+
+          <button
+            onClick={() => setShowShortcuts(true)}
+            title="Keyboard shortcuts (?)"
+            aria-label="Keyboard shortcuts"
+            className="hidden h-8 w-8 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-500 shadow-2xs transition-colors hover:text-slate-900 sm:inline-flex"
+          >
+            <Keyboard size={15} />
           </button>
 
           {activeTemplate && (
@@ -1073,428 +1332,67 @@ export default function TemplateEditorPage() {
         </div>
       </div>
 
-      {/* Canva-Style Contextual Toolbar (Dynamic based on selected element) */}
-      <div className="bg-white border border-slate-200/90 px-4 py-2 rounded-xl shadow-xs flex items-center justify-between gap-3 overflow-x-auto min-h-[44px]">
-        {selectedEl && !previewMode ? (
-          <div className="flex items-center gap-3 flex-wrap">
-            {/* Label / Type Badge */}
-            <div className="flex items-center gap-1.5 pr-2 border-r border-slate-200">
-              <span className="text-[10px] font-mono uppercase bg-sky-50 text-sky-700 border border-sky-200 px-1.5 py-0.5 rounded font-bold">
-                {selectedEl.type === "variable" ? `{{${selectedEl.variableKey}}}` : selectedEl.type}
-              </span>
-            </div>
-
-            {/* Typography Controls (When Text or Variable) */}
-            {(selectedEl.type === "text" || selectedEl.type === "variable") && (
-              <>
-                {/* Font Family Picker */}
-                <select
-                  value={selectedEl.style?.fontFamily || "Helvetica"}
-                  onChange={(e) =>
-                    updateSelectedElement({
-                      style: { ...selectedEl.style!, fontFamily: e.target.value },
-                    })
-                  }
-                  className="bg-slate-50 border border-slate-200 text-slate-800 text-xs rounded-lg px-2 py-1 font-medium focus:outline-none focus:border-sky-500 cursor-pointer"
-                >
-                  {FONT_FAMILIES.map((f) => (
-                    <option key={f.value} value={f.value}>
-                      {f.label}
-                    </option>
-                  ))}
-                </select>
-
-                {/* Font Size (+ / - / input) */}
-                <div className="flex items-center bg-slate-50 border border-slate-200 rounded-lg p-0.5">
-                  <button
-                    onClick={() =>
-                      updateSelectedElement({
-                        style: {
-                          ...selectedEl.style!,
-                          fontSize: Math.max(8, (selectedEl.style?.fontSize || 14) - 1),
-                        },
-                      })
-                    }
-                    className="p-1 text-slate-600 hover:text-slate-900 rounded hover:bg-slate-200/60"
-                  >
-                    <Minus size={12} />
-                  </button>
-                  <input
-                    type="number"
-                    value={selectedEl.style?.fontSize || 14}
-                    onChange={(e) =>
-                      updateSelectedElement({
-                        style: { ...selectedEl.style!, fontSize: Number(e.target.value) },
-                      })
-                    }
-                    className="w-10 text-center bg-transparent text-xs font-mono font-bold text-slate-900 focus:outline-none"
-                  />
-                  <button
-                    onClick={() =>
-                      updateSelectedElement({
-                        style: {
-                          ...selectedEl.style!,
-                          fontSize: (selectedEl.style?.fontSize || 14) + 1,
-                        },
-                      })
-                    }
-                    className="p-1 text-slate-600 hover:text-slate-900 rounded hover:bg-slate-200/60"
-                  >
-                    <Plus size={12} />
-                  </button>
-                </div>
-
-                {/* Bold, Italic, Underline */}
-                <div className="flex items-center bg-slate-50 border border-slate-200 rounded-lg p-0.5">
-                  <button
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => {
-                      if (richEditorRef.current?.applyToSelection("bold")) return;
-                      updateSelectedElement({
-                        style: {
-                          ...selectedEl.style!,
-                          fontWeight: (selectedEl.style?.fontWeight || 400) > 500 ? 400 : 700,
-                        },
-                      });
-                    }}
-                    className={`p-1.5 rounded transition-colors ${
-                      (selectedEl.style?.fontWeight || 400) > 500
-                        ? "bg-sky-600 text-white shadow-xs"
-                        : "text-slate-600 hover:text-slate-900 hover:bg-slate-200/60"
-                    }`}
-                    title="Bold"
-                  >
-                    <Bold size={13} />
-                  </button>
-                  <button
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => {
-                      if (richEditorRef.current?.applyToSelection("italic")) return;
-                      updateSelectedElement({
-                        style: {
-                          ...selectedEl.style!,
-                          fontStyle:
-                            selectedEl.style?.fontStyle === "italic" ? "normal" : "italic",
-                        },
-                      });
-                    }}
-                    className={`p-1.5 rounded transition-colors ${
-                      selectedEl.style?.fontStyle === "italic"
-                        ? "bg-sky-600 text-white shadow-xs"
-                        : "text-slate-600 hover:text-slate-900 hover:bg-slate-200/60"
-                    }`}
-                    title="Italic"
-                  >
-                    <Italic size={13} />
-                  </button>
-                  <button
-                    onMouseDown={(e) => e.preventDefault()}
-                    onClick={() => {
-                      if (richEditorRef.current?.applyToSelection("underline")) return;
-                      updateSelectedElement({
-                        style: {
-                          ...selectedEl.style!,
-                          textDecoration:
-                            selectedEl.style?.textDecoration === "underline" ? "none" : "underline",
-                        },
-                      });
-                    }}
-                    className={`p-1.5 rounded transition-colors ${
-                      selectedEl.style?.textDecoration === "underline"
-                        ? "bg-sky-600 text-white shadow-xs"
-                        : "text-slate-600 hover:text-slate-900 hover:bg-slate-200/60"
-                    }`}
-                    title="Underline"
-                  >
-                    <Underline size={13} />
-                  </button>
-                </div>
-
-                {/* Color Swatch & Native Color Input */}
-                <div className="flex items-center gap-1 bg-slate-50 border border-slate-200 rounded-lg p-1">
-                  <input
-                    type="color"
-                    value={selectedEl.style?.color || "#000000"}
-                    onMouseDown={() => {
-                      colorTargetsSelection.current = !!richEditorRef.current?.hasFocus();
-                    }}
-                    onChange={(e) => {
-                      if (
-                        colorTargetsSelection.current &&
-                        richEditorRef.current?.applyToSelection("foreColor", e.target.value, { useSaved: true })
-                      ) {
-                        return;
-                      }
-                      updateSelectedElement({
-                        style: { ...selectedEl.style!, color: e.target.value },
-                      });
-                    }}
-                    className="w-5 h-5 rounded border border-slate-300 p-0 cursor-pointer"
-                    title="Custom Text Color"
-                  />
-                  <div className="flex items-center gap-0.5">
-                    {CURATED_COLORS.slice(0, 5).map((c) => (
-                      <button
-                        key={c.value}
-                        onMouseDown={(e) => e.preventDefault()}
-                        onClick={() => {
-                          if (richEditorRef.current?.applyToSelection("foreColor", c.value)) return;
-                          updateSelectedElement({
-                            style: { ...selectedEl.style!, color: c.value },
-                          });
-                        }}
-                        style={{ backgroundColor: c.value }}
-                        className="w-3.5 h-3.5 rounded-full border border-slate-300/80 hover:scale-110 transition-transform"
-                        title={c.name}
-                      />
-                    ))}
-                  </div>
-                </div>
-
-                {/* Alignment */}
-                <div className="flex items-center bg-slate-50 border border-slate-200 rounded-lg p-0.5">
-                  {(["left", "center", "right"] as const).map((align) => (
-                    <button
-                      key={align}
-                      onClick={() =>
-                        updateSelectedElement({
-                          style: { ...selectedEl.style!, textAlign: align },
-                        })
-                      }
-                      className={`p-1.5 rounded transition-colors ${
-                        (selectedEl.style?.textAlign || "center") === align
-                          ? "bg-sky-600 text-white shadow-xs"
-                          : "text-slate-600 hover:text-slate-900 hover:bg-slate-200/60"
-                      }`}
-                      title={`Align ${align}`}
-                    >
-                      {align === "left" && <AlignLeft size={13} />}
-                      {align === "center" && <AlignCenter size={13} />}
-                      {align === "right" && <AlignRight size={13} />}
-                    </button>
-                  ))}
-                </div>
-              </>
-            )}
-
-            {/* Line / Divider Controls */}
-            {selectedEl.type === "line" && (
-              <>
-                <select
-                  value={selectedEl.style?.shapeType || "gold-divider"}
-                  onChange={(e) =>
-                    updateSelectedElement({
-                      style: {
-                        ...selectedEl.style!,
-                        shapeType: e.target.value as CertificateShapeType,
-                      },
-                    })
-                  }
-                  className="bg-slate-50 border border-slate-200 text-slate-800 text-xs rounded-lg px-2 py-1 font-medium focus:outline-none focus:border-sky-500 cursor-pointer"
-                >
-                  <option value="gold-divider">Gold Diamond Divider</option>
-                  <option value="double-line">Double Formal Line</option>
-                  <option value="line">Single Solid Rule</option>
-                  <option value="dashed-line">Dashed Rule</option>
-                  <option value="dotted-line">Dotted Rule</option>
-                </select>
-
-                <div className="flex items-center gap-1 bg-slate-50 border border-slate-200 rounded-lg p-1">
-                  <span className="text-[10px] text-slate-500 font-medium pl-1">Color:</span>
-                  <input
-                    type="color"
-                    value={selectedEl.style?.color || selectedEl.style?.borderColor || "#c59b27"}
-                    onChange={(e) =>
-                      updateSelectedElement({
-                        style: {
-                          ...selectedEl.style!,
-                          color: e.target.value,
-                          borderColor: e.target.value,
-                        },
-                      })
-                    }
-                    className="w-5 h-5 rounded border border-slate-300 p-0 cursor-pointer"
-                  />
-                </div>
-              </>
-            )}
-
-            {/* Shape / Badge Controls */}
-            {(selectedEl.type === "shape" || selectedEl.type === "badge") && (
-              <>
-                <select
-                  value={selectedEl.style?.shapeType || "rectangle"}
-                  onChange={(e) =>
-                    updateSelectedElement({
-                      style: {
-                        ...selectedEl.style!,
-                        shapeType: e.target.value as CertificateShapeType,
-                      },
-                    })
-                  }
-                  className="bg-slate-50 border border-slate-200 text-slate-800 text-xs rounded-lg px-2 py-1 font-medium focus:outline-none focus:border-sky-500 cursor-pointer"
-                >
-                  <option value="rectangle">Rectangle Frame</option>
-                  <option value="rounded">Rounded Pill Card</option>
-                  <option value="circle">Circle Seal</option>
-                  <option value="seal">Gold Verified Seal</option>
-                  <option value="medal">Excellence Medal</option>
-                </select>
-
-                <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-lg px-2 py-1">
-                  <span className="text-[10px] text-slate-500">Fill:</span>
-                  <input
-                    type="color"
-                    value={selectedEl.style?.backgroundColor || "#fef3c7"}
-                    onChange={(e) =>
-                      updateSelectedElement({
-                        style: { ...selectedEl.style!, backgroundColor: e.target.value },
-                      })
-                    }
-                    className="w-4 h-4 rounded border border-slate-300 p-0 cursor-pointer"
-                  />
-                  <span className="text-[10px] text-slate-500 pl-1">Border:</span>
-                  <input
-                    type="color"
-                    value={selectedEl.style?.borderColor || "#c59b27"}
-                    onChange={(e) =>
-                      updateSelectedElement({
-                        style: { ...selectedEl.style!, borderColor: e.target.value },
-                      })
-                    }
-                    className="w-4 h-4 rounded border border-slate-300 p-0 cursor-pointer"
-                  />
-                </div>
-              </>
-            )}
-
-            {/* Canvas Alignments & Position Quick Buttons */}
-            <div className="flex items-center gap-1 pl-2 border-l border-slate-200">
+      {/* Studio body: tool rail · flyout · canvas · inspector */}
+      <div className="relative flex min-h-0 flex-1">
+        {/* Tool rail */}
+        <nav
+          aria-label="Design tools"
+          className="z-30 flex w-[68px] shrink-0 flex-col items-center gap-1 overflow-y-auto border-r border-slate-200/70 bg-white/85 py-3 backdrop-blur-xl"
+        >
+          {STUDIO_TABS.map(({ id, label, Icon }) => {
+            const active = panelOpen && activeSidebarTab === id;
+            return (
               <button
-                onClick={alignSelectedCenterHorizontal}
-                title="Center Horizontally on Canvas"
-                className="bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200 px-2 py-1 rounded text-xs font-semibold flex items-center gap-1 transition-colors"
+                key={id}
+                onClick={() => openStudioTab(id)}
+                aria-pressed={active}
+                title={label}
+                className={`group flex w-[58px] flex-col items-center gap-1 rounded-[12px] py-1.5 text-[10.5px] font-medium transition-colors ${
+                  active ? "text-sky-700" : "text-slate-500 hover:text-slate-900"
+                }`}
               >
-                <AlignCenter size={12} />
-                <span>Center X</span>
+                <span
+                  className={`inline-flex h-9 w-9 items-center justify-center rounded-[11px] transition-all duration-200 group-active:scale-90 ${
+                    active
+                      ? "bg-gradient-to-br from-sky-500 to-indigo-500 text-white shadow-[0_8px_20px_-8px_rgb(79_70_229/0.8)]"
+                      : "group-hover:bg-slate-100"
+                  }`}
+                >
+                  <Icon size={18} />
+                </span>
+                {label}
               </button>
-              <button
-                onClick={alignSelectedCenterVertical}
-                title="Center Vertically on Canvas"
-                className="bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200 px-2 py-1 rounded text-xs font-semibold flex items-center gap-1 transition-colors"
-              >
-                <span>Center Y</span>
-              </button>
-            </div>
+            );
+          })}
+          <div className="mt-auto flex flex-col items-center gap-1 pt-2">
+            <button
+              onClick={() => setShowShortcuts(true)}
+              title="Keyboard shortcuts (?)"
+              aria-label="Keyboard shortcuts"
+              className="inline-flex h-9 w-9 items-center justify-center rounded-[11px] text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-900"
+            >
+              <Keyboard size={17} />
+            </button>
           </div>
-        ) : (
-          <div className="text-xs text-slate-500 font-medium flex items-center gap-2">
-            <Sparkles size={14} className="text-amber-500" />
-            <span>Select any element on the certificate canvas to format typography, colors, borders and alignment.</span>
-          </div>
-        )}
+        </nav>
 
-        {/* Global Toolbar Actions */}
-        {selectedEl && !previewMode && (
-          <div className="flex items-center gap-1.5 pl-2 border-l border-slate-200 shrink-0">
+        {/* Flyout panel */}
+        {panelOpen && (
+        <div className="absolute inset-y-0 left-[68px] z-20 flex w-[300px] flex-col border-r border-slate-200/70 bg-white/95 shadow-2xl backdrop-blur-xl animate-flyout-in lg:static lg:shadow-none">
+          <div className="flex h-12 shrink-0 items-center justify-between border-b border-slate-200/60 px-4">
+            <span className="text-[13px] font-semibold tracking-tight text-slate-900">
+              {STUDIO_TABS.find((t) => t.id === activeSidebarTab)?.label}
+            </span>
             <button
-              onClick={bringElementForward}
-              title="Bring Forward"
-              className="p-1.5 text-slate-600 hover:text-slate-900 rounded hover:bg-slate-100"
+              onClick={() => setPanelOpen(false)}
+              aria-label="Close panel"
+              title="Close panel"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-[8px] text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-900"
             >
-              <ArrowUp size={13} />
-            </button>
-            <button
-              onClick={sendElementBackward}
-              title="Send Backward"
-              className="p-1.5 text-slate-600 hover:text-slate-900 rounded hover:bg-slate-100"
-            >
-              <ArrowDown size={13} />
-            </button>
-            <button
-              onClick={toggleElementLock}
-              title={selectedEl.locked ? "Unlock" : "Lock Position"}
-              className={`p-1.5 rounded ${
-                selectedEl.locked ? "text-amber-600 bg-amber-50" : "text-slate-600 hover:bg-slate-100"
-              }`}
-            >
-              {selectedEl.locked ? <Lock size={13} /> : <Unlock size={13} />}
-            </button>
-            <button
-              onClick={duplicateSelectedElement}
-              title="Duplicate (Ctrl+D)"
-              className="p-1.5 text-slate-600 hover:text-slate-900 rounded hover:bg-slate-100"
-            >
-              <Copy size={13} />
-            </button>
-            <button
-              onClick={deleteSelectedElement}
-              title="Delete (Delete)"
-              className="p-1.5 text-rose-600 hover:bg-rose-50 rounded"
-            >
-              <Trash2 size={13} />
+              <PanelLeftClose size={15} />
             </button>
           </div>
-        )}
-      </div>
-
-      {/* Main Studio 3-Column Layout */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-        {/* Left Elements Sidebar (Tabs & Drawer) - 3 Columns */}
-        <div className="lg:col-span-3 bg-white border border-slate-200/90 rounded-2xl p-4 shadow-xs space-y-4">
-          {/* Navigation Category Tabs */}
-          <div className="grid grid-cols-5 gap-1 bg-slate-100 p-1 rounded-xl">
-            <button
-              onClick={() => setActiveSidebarTab("elements")}
-              className={`py-1.5 text-[11px] font-semibold rounded-lg transition-all ${
-                activeSidebarTab === "elements"
-                  ? "bg-white text-sky-700 shadow-xs"
-                  : "text-slate-600 hover:text-slate-900"
-              }`}
-            >
-              Fields
-            </button>
-            <button
-              onClick={() => setActiveSidebarTab("lines")}
-              className={`py-1.5 text-[11px] font-semibold rounded-lg transition-all ${
-                activeSidebarTab === "lines"
-                  ? "bg-white text-sky-700 shadow-xs"
-                  : "text-slate-600 hover:text-slate-900"
-              }`}
-            >
-              Lines
-            </button>
-            <button
-              onClick={() => setActiveSidebarTab("shapes")}
-              className={`py-1.5 text-[11px] font-semibold rounded-lg transition-all ${
-                activeSidebarTab === "shapes"
-                  ? "bg-white text-sky-700 shadow-xs"
-                  : "text-slate-600 hover:text-slate-900"
-              }`}
-            >
-              Badges
-            </button>
-            <button
-              onClick={() => setActiveSidebarTab("assets")}
-              className={`py-1.5 text-[11px] font-semibold rounded-lg transition-all ${
-                activeSidebarTab === "assets"
-                  ? "bg-white text-sky-700 shadow-xs"
-                  : "text-slate-600 hover:text-slate-900"
-              }`}
-            >
-              Signs
-            </button>
-            <button
-              onClick={() => setActiveSidebarTab("layers")}
-              className={`py-1.5 text-[11px] font-semibold rounded-lg transition-all ${
-                activeSidebarTab === "layers"
-                  ? "bg-white text-sky-700 shadow-xs"
-                  : "text-slate-600 hover:text-slate-900"
-              }`}
-            >
-              Layers
-            </button>
-          </div>
+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
 
           {/* TAB 1: Certificate Fields & Dynamic Variables */}
           {activeSidebarTab === "elements" && (
@@ -1740,7 +1638,7 @@ export default function TemplateEditorPage() {
                   </a>
                 </div>
               ) : (
-                <div className="space-y-2 max-h-64 overflow-y-auto pr-1">
+                <div className="space-y-2">
                   {assets.map((asset) => (
                     <button
                       key={asset._id}
@@ -1767,7 +1665,7 @@ export default function TemplateEditorPage() {
                 <span>Active Layers ({elements.length})</span>
                 <span className="text-[10px] font-normal lowercase">z-index order</span>
               </div>
-              <div className="space-y-1 max-h-72 overflow-y-auto pr-1">
+              <div className="space-y-1">
                 {[...elements].reverse().map((el, revIdx) => {
                   const actualIdx = elements.length - 1 - revIdx;
                   const isSelected = el.id === selectedElementId;
@@ -1817,12 +1715,383 @@ export default function TemplateEditorPage() {
               </div>
             </div>
           )}
+          </div>
         </div>
+        )}
 
-        {/* Center Canvas Viewport - 6 Columns */}
-        <div className="lg:col-span-6 bg-slate-100/90 border border-slate-200/90 rounded-2xl p-4 flex flex-col items-center justify-center min-h-[660px] overflow-hidden shadow-inner relative">
+        {/* Canvas stage */}
+        <div className="relative flex min-w-0 flex-1 flex-col overflow-hidden">
+          {/* Floating contextual toolbar (Canva-style, follows the selection) */}
+          {(activeTemplate || previewUrl) && !previewMode && (
+          <div className="pointer-events-none absolute inset-x-3 top-3 z-30 flex justify-center">
+          <div
+            key={selectedEl?.id || "none"}
+            className="studio-glass pointer-events-auto flex min-h-[44px] max-w-full items-center justify-between gap-3 overflow-x-auto rounded-[14px] px-3 py-1.5 animate-pop"
+          >
+          {selectedEl && !previewMode ? (
+            <div className="flex items-center gap-3 flex-wrap">
+              {/* Label / Type Badge */}
+              <div className="flex items-center gap-1.5 pr-2 border-r border-slate-200">
+                <span className="text-[10px] font-mono uppercase bg-sky-50 text-sky-700 border border-sky-200 px-1.5 py-0.5 rounded font-bold">
+                  {selectedEl.type === "variable" ? `{{${selectedEl.variableKey}}}` : selectedEl.type}
+                </span>
+              </div>
+
+              {/* Typography Controls (When Text or Variable) */}
+              {(selectedEl.type === "text" || selectedEl.type === "variable") && (
+                <>
+                  {/* Font Family Picker */}
+                  <SearchableSelect
+                    size="sm"
+                    searchable
+                    aria-label="Font family"
+                    value={selectedEl.style?.fontFamily || "Helvetica"}
+                    onChange={(v) =>
+                      updateSelectedElement({
+                        style: { ...selectedEl.style!, fontFamily: v },
+                      })
+                    }
+                    searchPlaceholder="Search fonts…"
+                    className="w-40"
+                    options={fontOptionsFor(selectedEl.style?.fontFamily || "Helvetica")}
+                  />
+
+                  {/* Font Size (+ / - / input) */}
+                  <div className="flex items-center bg-slate-50 border border-slate-200 rounded-lg p-0.5">
+                    <button
+                      onClick={() =>
+                        updateSelectedElement({
+                          style: {
+                            ...selectedEl.style!,
+                            fontSize: Math.max(8, (selectedEl.style?.fontSize || 14) - 1),
+                          },
+                        })
+                      }
+                      className="p-1 text-slate-600 hover:text-slate-900 rounded hover:bg-slate-200/60"
+                    >
+                      <Minus size={12} />
+                    </button>
+                    <input
+                      type="number"
+                      value={selectedEl.style?.fontSize || 14}
+                      onChange={(e) =>
+                        updateSelectedElement({
+                          style: { ...selectedEl.style!, fontSize: Number(e.target.value) },
+                        })
+                      }
+                      className="w-10 text-center bg-transparent text-xs font-mono font-bold text-slate-900 focus:outline-none"
+                    />
+                    <button
+                      onClick={() =>
+                        updateSelectedElement({
+                          style: {
+                            ...selectedEl.style!,
+                            fontSize: (selectedEl.style?.fontSize || 14) + 1,
+                          },
+                        })
+                      }
+                      className="p-1 text-slate-600 hover:text-slate-900 rounded hover:bg-slate-200/60"
+                    >
+                      <Plus size={12} />
+                    </button>
+                  </div>
+
+                  {/* Bold, Italic, Underline */}
+                  <div className="flex items-center bg-slate-50 border border-slate-200 rounded-lg p-0.5">
+                    <button
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        if (richEditorRef.current?.applyToSelection("bold")) return;
+                        updateSelectedElement({
+                          style: {
+                            ...selectedEl.style!,
+                            fontWeight: (selectedEl.style?.fontWeight || 400) > 500 ? 400 : 700,
+                          },
+                        });
+                      }}
+                      className={`p-1.5 rounded transition-colors ${
+                        (selectedEl.style?.fontWeight || 400) > 500
+                          ? "bg-sky-600 text-white shadow-xs"
+                          : "text-slate-600 hover:text-slate-900 hover:bg-slate-200/60"
+                      }`}
+                      title="Bold"
+                    >
+                      <Bold size={13} />
+                    </button>
+                    <button
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        if (richEditorRef.current?.applyToSelection("italic")) return;
+                        updateSelectedElement({
+                          style: {
+                            ...selectedEl.style!,
+                            fontStyle:
+                              selectedEl.style?.fontStyle === "italic" ? "normal" : "italic",
+                          },
+                        });
+                      }}
+                      className={`p-1.5 rounded transition-colors ${
+                        selectedEl.style?.fontStyle === "italic"
+                          ? "bg-sky-600 text-white shadow-xs"
+                          : "text-slate-600 hover:text-slate-900 hover:bg-slate-200/60"
+                      }`}
+                      title="Italic"
+                    >
+                      <Italic size={13} />
+                    </button>
+                    <button
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => {
+                        if (richEditorRef.current?.applyToSelection("underline")) return;
+                        updateSelectedElement({
+                          style: {
+                            ...selectedEl.style!,
+                            textDecoration:
+                              selectedEl.style?.textDecoration === "underline" ? "none" : "underline",
+                          },
+                        });
+                      }}
+                      className={`p-1.5 rounded transition-colors ${
+                        selectedEl.style?.textDecoration === "underline"
+                          ? "bg-sky-600 text-white shadow-xs"
+                          : "text-slate-600 hover:text-slate-900 hover:bg-slate-200/60"
+                      }`}
+                      title="Underline"
+                    >
+                      <Underline size={13} />
+                    </button>
+                  </div>
+
+                  {/* Color Swatch & Native Color Input */}
+                  <div className="flex items-center gap-1 bg-slate-50 border border-slate-200 rounded-lg p-1">
+                    <input
+                      type="color"
+                      value={selectedEl.style?.color || "#000000"}
+                      onMouseDown={() => {
+                        colorTargetsSelection.current = !!richEditorRef.current?.hasFocus();
+                      }}
+                      onChange={(e) => {
+                        if (
+                          colorTargetsSelection.current &&
+                          richEditorRef.current?.applyToSelection("foreColor", e.target.value, { useSaved: true })
+                        ) {
+                          return;
+                        }
+                        updateSelectedElement({
+                          style: { ...selectedEl.style!, color: e.target.value },
+                        });
+                      }}
+                      className="w-5 h-5 rounded border border-slate-300 p-0 cursor-pointer"
+                      title="Custom Text Color"
+                    />
+                    <div className="flex items-center gap-0.5">
+                      {CURATED_COLORS.slice(0, 5).map((c) => (
+                        <button
+                          key={c.value}
+                          onMouseDown={(e) => e.preventDefault()}
+                          onClick={() => {
+                            if (richEditorRef.current?.applyToSelection("foreColor", c.value)) return;
+                            updateSelectedElement({
+                              style: { ...selectedEl.style!, color: c.value },
+                            });
+                          }}
+                          style={{ backgroundColor: c.value }}
+                          className="w-3.5 h-3.5 rounded-full border border-slate-300/80 hover:scale-110 transition-transform"
+                          title={c.name}
+                        />
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* Alignment */}
+                  <div className="flex items-center bg-slate-50 border border-slate-200 rounded-lg p-0.5">
+                    {(["left", "center", "right"] as const).map((align) => (
+                      <button
+                        key={align}
+                        onClick={() =>
+                          updateSelectedElement({
+                            style: { ...selectedEl.style!, textAlign: align },
+                          })
+                        }
+                        className={`p-1.5 rounded transition-colors ${
+                          (selectedEl.style?.textAlign || "center") === align
+                            ? "bg-sky-600 text-white shadow-xs"
+                            : "text-slate-600 hover:text-slate-900 hover:bg-slate-200/60"
+                        }`}
+                        title={`Align ${align}`}
+                      >
+                        {align === "left" && <AlignLeft size={13} />}
+                        {align === "center" && <AlignCenter size={13} />}
+                        {align === "right" && <AlignRight size={13} />}
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              {/* Line / Divider Controls */}
+              {selectedEl.type === "line" && (
+                <>
+                  <SearchableSelect
+                    size="sm"
+                    searchable
+                    aria-label="Line style"
+                    value={selectedEl.style?.shapeType || "gold-divider"}
+                    onChange={(v) =>
+                      updateSelectedElement({
+                        style: { ...selectedEl.style!, shapeType: v as CertificateShapeType },
+                      })
+                    }
+                    className="w-44"
+                    options={[{ value: "gold-divider", label: "Gold Diamond Divider" }, { value: "double-line", label: "Double Formal Line" }, { value: "line", label: "Single Solid Rule" }, { value: "dashed-line", label: "Dashed Rule" }, { value: "dotted-line", label: "Dotted Rule" }]}
+                  />
+
+                  <div className="flex items-center gap-1 bg-slate-50 border border-slate-200 rounded-lg p-1">
+                    <span className="text-[10px] text-slate-500 font-medium pl-1">Color:</span>
+                    <input
+                      type="color"
+                      value={selectedEl.style?.color || selectedEl.style?.borderColor || "#c59b27"}
+                      onChange={(e) =>
+                        updateSelectedElement({
+                          style: {
+                            ...selectedEl.style!,
+                            color: e.target.value,
+                            borderColor: e.target.value,
+                          },
+                        })
+                      }
+                      className="w-5 h-5 rounded border border-slate-300 p-0 cursor-pointer"
+                    />
+                  </div>
+                </>
+              )}
+
+              {/* Shape / Badge Controls */}
+              {(selectedEl.type === "shape" || selectedEl.type === "badge") && (
+                <>
+                  <SearchableSelect
+                    size="sm"
+                    searchable
+                    aria-label="Shape style"
+                    value={selectedEl.style?.shapeType || "rectangle"}
+                    onChange={(v) =>
+                      updateSelectedElement({
+                        style: { ...selectedEl.style!, shapeType: v as CertificateShapeType },
+                      })
+                    }
+                    className="w-44"
+                    options={[{ value: "rectangle", label: "Rectangle Frame" }, { value: "rounded", label: "Rounded Pill Card" }, { value: "circle", label: "Circle Seal" }, { value: "seal", label: "Gold Verified Seal" }, { value: "medal", label: "Excellence Medal" }]}
+                  />
+
+                  <div className="flex items-center gap-1.5 bg-slate-50 border border-slate-200 rounded-lg px-2 py-1">
+                    <span className="text-[10px] text-slate-500">Fill:</span>
+                    <input
+                      type="color"
+                      value={selectedEl.style?.backgroundColor || "#fef3c7"}
+                      onChange={(e) =>
+                        updateSelectedElement({
+                          style: { ...selectedEl.style!, backgroundColor: e.target.value },
+                        })
+                      }
+                      className="w-4 h-4 rounded border border-slate-300 p-0 cursor-pointer"
+                    />
+                    <span className="text-[10px] text-slate-500 pl-1">Border:</span>
+                    <input
+                      type="color"
+                      value={selectedEl.style?.borderColor || "#c59b27"}
+                      onChange={(e) =>
+                        updateSelectedElement({
+                          style: { ...selectedEl.style!, borderColor: e.target.value },
+                        })
+                      }
+                      className="w-4 h-4 rounded border border-slate-300 p-0 cursor-pointer"
+                    />
+                  </div>
+                </>
+              )}
+
+              {/* Canvas Alignments & Position Quick Buttons */}
+              <div className="flex items-center gap-1 pl-2 border-l border-slate-200">
+                <button
+                  onClick={alignSelectedCenterHorizontal}
+                  title="Center Horizontally on Canvas"
+                  className="bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200 px-2 py-1 rounded text-xs font-semibold flex items-center gap-1 transition-colors"
+                >
+                  <AlignCenter size={12} />
+                  <span>Center X</span>
+                </button>
+                <button
+                  onClick={alignSelectedCenterVertical}
+                  title="Center Vertically on Canvas"
+                  className="bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200 px-2 py-1 rounded text-xs font-semibold flex items-center gap-1 transition-colors"
+                >
+                  <span>Center Y</span>
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex items-center gap-2 px-1 text-[12px] font-medium text-slate-500">
+              <Sparkles size={14} className="text-amber-500" />
+              <span>Select an element to edit it · Right-click for more · Press <kbd className="rounded border border-slate-200 bg-slate-50 px-1 font-mono text-[10px]">?</kbd> for shortcuts</span>
+            </div>
+          )}
+
+          {/* Global Toolbar Actions */}
+          {selectedEl && !previewMode && (
+            <div className="flex items-center gap-1.5 pl-2 border-l border-slate-200 shrink-0">
+              <button
+                onClick={bringElementForward}
+                title="Bring Forward"
+                className="p-1.5 text-slate-600 hover:text-slate-900 rounded hover:bg-slate-100"
+              >
+                <ArrowUp size={13} />
+              </button>
+              <button
+                onClick={sendElementBackward}
+                title="Send Backward"
+                className="p-1.5 text-slate-600 hover:text-slate-900 rounded hover:bg-slate-100"
+              >
+                <ArrowDown size={13} />
+              </button>
+              <button
+                onClick={toggleElementLock}
+                title={selectedEl.locked ? "Unlock" : "Lock Position"}
+                className={`p-1.5 rounded ${
+                  selectedEl.locked ? "text-amber-600 bg-amber-50" : "text-slate-600 hover:bg-slate-100"
+                }`}
+              >
+                {selectedEl.locked ? <Lock size={13} /> : <Unlock size={13} />}
+              </button>
+              <button
+                onClick={duplicateSelectedElement}
+                title="Duplicate (Ctrl+D)"
+                className="p-1.5 text-slate-600 hover:text-slate-900 rounded hover:bg-slate-100"
+              >
+                <Copy size={13} />
+              </button>
+              <button
+                onClick={deleteSelectedElement}
+                title="Delete (Delete)"
+                className="p-1.5 text-rose-600 hover:bg-rose-50 rounded"
+              >
+                <Trash2 size={13} />
+              </button>
+            </div>
+          )}
+          </div>
+          </div>
+          )}
+
+          <div
+            ref={viewportRef}
+            data-studio-bg
+            onPointerDown={(e) => {
+              if ((e.target as HTMLElement).dataset.studioBg !== undefined) setSelectedElementId(null);
+            }}
+            className="studio-canvas-bg relative min-h-0 flex-1 overflow-auto"
+          >
           {!activeTemplate && !previewUrl ? (
-            <div className="text-center text-slate-500 space-y-3 p-8">
+            <div className="flex h-full flex-col items-center justify-center gap-3 p-8 text-center text-slate-500">
               <FolderKanban size={48} className="mx-auto text-slate-400" />
               <p className="text-sm font-medium text-slate-700">No certificate template loaded</p>
               <button
@@ -1833,19 +2102,19 @@ export default function TemplateEditorPage() {
               </button>
             </div>
           ) : (
-            <div className="flex flex-col items-center gap-3 w-full">
+            <div data-studio-bg className="grid min-h-full w-max min-w-full place-items-center px-14 pb-24 pt-20">
               {/* Canvas Viewport Scroll Area */}
-              <div className="w-full flex items-center justify-center overflow-auto p-2">
+              <div className="contents">
                 <div
-                  className="relative bg-slate-200/70 border border-slate-300 rounded-xl p-3 shadow-xl transition-all"
+                  className="studio-page relative"
                   style={{
-                    minWidth: `${canvasWidth + 24}px`,
-                    minHeight: `${canvasHeight + 24}px`,
+                    width: `${canvasWidth}px`,
+                    height: `${canvasHeight}px`,
                   }}
                 >
                   <div
                     ref={canvasRef}
-                    className="relative bg-white shadow-2xl overflow-hidden rounded border border-slate-300 select-none"
+                    className="light-island relative bg-white overflow-hidden select-none"
                     style={{
                       width: `${canvasWidth}px`,
                       height: `${canvasHeight}px`,
@@ -1854,113 +2123,70 @@ export default function TemplateEditorPage() {
                       backgroundRepeat: "no-repeat",
                       backgroundPosition: "center",
                     }}
+                    onPointerDown={(e) => {
+                      if (e.target === e.currentTarget) setSelectedElementId(null);
+                    }}
                     onPointerMove={(e) => {
-                      const rect = e.currentTarget.getBoundingClientRect();
-                      const currentMouseX = (e.clientX - rect.left) * invScale;
-                      const currentMouseY = (e.clientY - rect.top) * invScale;
+                      if (!(isDragging || isResizing) || !selectedElementId) return;
+                      const activeEl = elements.find((el) => el.id === selectedElementId);
+                      if (!activeEl || activeEl.locked) return;
+                      // Keep receiving moves when the pointer leaves the page
+                      if (!e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.setPointerCapture(e.pointerId);
+                      movedRef.current = true;
 
-                      // Smart Snapping to Center X & Y
-                      const canvasMidX = tmplWidth / 2;
-                      const canvasMidY = tmplHeight / 2;
+                      const page = { width: tmplWidth, height: tmplHeight };
+                      const targets = snapTargetsFor(activeEl.id);
+                      const snapping = snapToCenter && !e.altKey;
+                      const threshold = 6 * invScale;
 
-                      if (isDragging && selectedElementId) {
-                        const activeEl = elements.find((el) => el.id === selectedElementId);
-                        if (!activeEl || activeEl.locked) return;
-
-                        let newX = Math.round(currentMouseX - dragOffset.x);
-                        let newY = Math.round(currentMouseY - dragOffset.y);
-
-                        // Snap to center X
-                        const elMidX = newX + activeEl.position.width / 2;
-                        if (snapToCenter && Math.abs(elMidX - canvasMidX) < 6) {
-                          newX = Math.round(canvasMidX - activeEl.position.width / 2);
-                          setActiveGuideX(canvasMidX * scale);
-                        } else {
-                          setActiveGuideX(null);
+                      if (isDragging) {
+                        const rect = e.currentTarget.getBoundingClientRect();
+                        let box: SnapBox = {
+                          x: (e.clientX - rect.left) * invScale - dragOffset.x,
+                          y: (e.clientY - rect.top) * invScale - dragOffset.y,
+                          width: activeEl.position.width,
+                          height: activeEl.position.height,
+                        };
+                        // Shift: lock to the dominant axis
+                        if (e.shiftKey) {
+                          const s0 = dragStartRef.current;
+                          if (Math.abs(box.x - s0.x) >= Math.abs(box.y - s0.y)) box.y = s0.y;
+                          else box.x = s0.x;
                         }
-
-                        // Snap to center Y
-                        const elMidY = newY + activeEl.position.height / 2;
-                        if (snapToCenter && Math.abs(elMidY - canvasMidY) < 6) {
-                          newY = Math.round(canvasMidY - activeEl.position.height / 2);
-                          setActiveGuideY(canvasMidY * scale);
-                        } else {
-                          setActiveGuideY(null);
-                        }
-
-                        const clampedX = Math.max(0, Math.min(tmplWidth - activeEl.position.width, newX));
-                        const clampedY = Math.max(0, Math.min(tmplHeight - activeEl.position.height, newY));
-
-                        updateSelectedElement({
-                          position: {
-                            ...activeEl.position,
-                            x: clampedX,
-                            y: clampedY,
-                          },
-                        });
-                      } else if (isResizing && selectedElementId && resizeHandle) {
-                        const activeEl = elements.find((el) => el.id === selectedElementId);
-                        if (!activeEl || activeEl.locked) return;
-
+                        box = snapping
+                          ? snapMove(box, targets, page, threshold)
+                          : { ...box, x: Math.round(box.x), y: Math.round(box.y) };
+                        box = clampMove(box, page);
+                        setGuides(snapping ? computeGuides(box, targets, page) : []);
+                        updateSelectedElement({ position: { ...activeEl.position, x: box.x, y: box.y } });
+                      } else if (isResizing && resizeHandle) {
+                        const handle = resizeHandle as ResizeHandle;
                         const dx = (e.clientX - resizeInitBox.mouseX) * invScale;
                         const dy = (e.clientY - resizeInitBox.mouseY) * invScale;
-
-                        let newX = resizeInitBox.x;
-                        let newY = resizeInitBox.y;
-                        let newW = resizeInitBox.width;
-                        let newH = resizeInitBox.height;
-
-                        if (resizeHandle.includes("e")) newW = Math.max(20, resizeInitBox.width + dx);
-                        if (resizeHandle.includes("s")) newH = Math.max(10, resizeInitBox.height + dy);
-                        if (resizeHandle.includes("w")) {
-                          const potentialW = resizeInitBox.width - dx;
-                          if (potentialW >= 20) {
-                            newW = potentialW;
-                            newX = resizeInitBox.x + dx;
-                          }
-                        }
-                        if (resizeHandle.includes("n")) {
-                          const potentialH = resizeInitBox.height - dy;
-                          if (potentialH >= 10) {
-                            newH = potentialH;
-                            newY = resizeInitBox.y + dy;
-                          }
-                        }
-
-                        updateSelectedElement({
-                          position: {
-                            x: Math.max(0, Math.round(newX)),
-                            y: Math.max(0, Math.round(newY)),
-                            width: Math.round(newW),
-                            height: Math.round(newH),
-                          },
-                        });
+                        let box = resizeBox(resizeInitBox, handle, dx, dy, e.shiftKey);
+                        box = snapping && !e.shiftKey
+                          ? snapResize(box, handle, targets, page, threshold)
+                          : { x: Math.round(box.x), y: Math.round(box.y), width: Math.round(box.width), height: Math.round(box.height) };
+                        box = clampResize(box, page);
+                        setGuides(snapping ? computeGuides(box, targets, page) : []);
+                        updateSelectedElement({ position: box });
                       }
                     }}
-                    onPointerUp={() => {
-                      if (isDragging || isResizing) {
-                        pushHistory(elements);
-                      }
-                      setIsDragging(false);
-                      setIsResizing(false);
-                      setResizeHandle(null);
-                      setActiveGuideX(null);
-                      setActiveGuideY(null);
-                    }}
+                    onPointerUp={endPointerGesture}
+                    onPointerCancel={endPointerGesture}
                   >
-                    {/* Center Alignment Guides */}
-                    {activeGuideX !== null && (
+                    {/* Smart guides (page = sky, element = pink) */}
+                    {guides.map((g, i) => (
                       <div
-                        className="absolute top-0 bottom-0 border-l border-dashed border-sky-500 pointer-events-none z-30"
-                        style={{ left: `${activeGuideX}px` }}
+                        key={`${g.axis}-${g.kind}-${i}`}
+                        className="pointer-events-none absolute z-40"
+                        style={
+                          g.axis === "x"
+                            ? { left: g.pos * scale - 0.5, top: g.from * scale, width: 1, height: Math.max(1, (g.to - g.from) * scale), background: g.kind === "page" ? "#0ea5e9" : "#ec4899" }
+                            : { top: g.pos * scale - 0.5, left: g.from * scale, height: 1, width: Math.max(1, (g.to - g.from) * scale), background: g.kind === "page" ? "#0ea5e9" : "#ec4899" }
+                        }
                       />
-                    )}
-                    {activeGuideY !== null && (
-                      <div
-                        className="absolute left-0 right-0 border-t border-dashed border-sky-500 pointer-events-none z-30"
-                        style={{ top: `${activeGuideY}px` }}
-                      />
-                    )}
+                    ))}
 
                     {/* Canvas Elements */}
                     {elements.map((el) => {
@@ -1995,9 +2221,19 @@ export default function TemplateEditorPage() {
                               editor?.focus();
                             }, 50);
                           }}
+                          onContextMenu={(e) => {
+                            if (previewMode) return;
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setSelectedElementId(el.id);
+                            setCtxMenu({ x: e.clientX, y: e.clientY });
+                          }}
                           onPointerDown={(e) => {
                             e.stopPropagation();
                             setSelectedElementId(el.id);
+                            if (e.button !== 0) return;
+                            movedRef.current = false;
+                            dragStartRef.current = { x: el.position.x, y: el.position.y };
                             if (!previewMode && !el.locked) {
                               setIsDragging(true);
                               const rect = canvasRef.current?.getBoundingClientRect();
@@ -2015,8 +2251,8 @@ export default function TemplateEditorPage() {
                             previewMode
                               ? "cursor-default"
                               : isSelected
-                              ? "ring-2 ring-sky-500 bg-sky-500/10 shadow-lg z-20 cursor-grab active:cursor-grabbing"
-                              : "border border-dashed border-slate-400/70 hover:border-sky-500 bg-white/30 rounded hover:bg-sky-50/20 z-10 cursor-grab"
+                              ? "ring-2 ring-sky-500 shadow-[0_0_0_5px_rgb(14_165_233/0.14)] z-20 cursor-grab active:cursor-grabbing"
+                              : "border border-dashed border-slate-400/45 hover:border-solid hover:border-sky-500 hover:shadow-[0_0_0_3px_rgb(14_165_233/0.12)] z-10 cursor-grab"
                           }`}
                           style={{
                             left: `${elLeft}px`,
@@ -2305,75 +2541,148 @@ export default function TemplateEditorPage() {
                 </div>
               </div>
 
-              {/* Bottom Canvas Viewport Toolbar (Zoom & Guides) */}
-              <div className="flex items-center gap-3 bg-white border border-slate-200 px-4 py-1.5 rounded-full shadow-xs text-xs">
-                {/* Zoom Controls */}
-                <div className="flex items-center gap-1">
-                  <button
-                    onClick={() => setZoom((prev) => Math.max(0.5, prev - 0.1))}
-                    title="Zoom Out"
-                    className="p-1 text-slate-600 hover:text-slate-900 rounded hover:bg-slate-100"
-                  >
-                    <ZoomOut size={13} />
-                  </button>
-                  <span className="font-mono text-xs font-bold text-slate-800 w-12 text-center">
-                    {Math.round(zoom * 100)}%
-                  </span>
-                  <button
-                    onClick={() => setZoom((prev) => Math.min(2.0, prev + 0.1))}
-                    title="Zoom In"
-                    className="p-1 text-slate-600 hover:text-slate-900 rounded hover:bg-slate-100"
-                  >
-                    <ZoomIn size={13} />
-                  </button>
-                  <button
-                    onClick={() => setZoom(1.0)}
-                    title="Reset Zoom to 100%"
-                    className="text-[10px] font-medium text-slate-600 hover:text-slate-900 px-1.5 py-0.5 rounded border border-slate-200"
-                  >
-                    100%
-                  </button>
-                </div>
+            </div>
+          )}
+          </div>
 
-                <div className="h-4 w-px bg-slate-200" />
-
-                {/* Snapping Toggle */}
+          {/* Floating zoom dock */}
+          {(activeTemplate || previewUrl) && (
+            <div className="pointer-events-none absolute inset-x-0 bottom-4 z-30 flex justify-center px-3">
+              <div className="studio-glass pointer-events-auto flex max-w-full items-center gap-1 overflow-x-auto rounded-full px-1.5 py-1 text-xs">
+                <button
+                  onClick={() => setZoom(zoom / 1.2)}
+                  title="Zoom out (Ctrl -)"
+                  aria-label="Zoom out"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-full text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900"
+                >
+                  <ZoomOut size={15} />
+                </button>
+                <input
+                  type="range"
+                  min={10}
+                  max={400}
+                  step={1}
+                  value={Math.round(zoom * 100)}
+                  onChange={(e) => setZoom(Number(e.target.value) / 100)}
+                  aria-label="Zoom level"
+                  className="studio-range hidden w-28 sm:block"
+                />
+                <button
+                  onClick={() => setZoom(zoom * 1.2)}
+                  title="Zoom in (Ctrl +)"
+                  aria-label="Zoom in"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-full text-slate-600 transition-colors hover:bg-slate-100 hover:text-slate-900"
+                >
+                  <ZoomIn size={15} />
+                </button>
+                <button
+                  onClick={() => setZoom(1)}
+                  title="Actual size (Ctrl 1)"
+                  className="h-8 w-14 rounded-full font-mono text-[12px] font-semibold tabular-nums text-slate-800 transition-colors hover:bg-slate-100"
+                >
+                  {Math.round(zoom * 100)}%
+                </button>
+                <span className="mx-0.5 h-5 w-px bg-slate-200" />
+                <button
+                  onClick={() => setZoomSetting("fit")}
+                  aria-pressed={zoomSetting === "fit"}
+                  title="Fit page to screen (Ctrl 0)"
+                  className={`inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-[12px] font-medium transition-colors ${
+                    zoomSetting === "fit" ? "bg-sky-50 text-sky-700" : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                  }`}
+                >
+                  <Scan size={14} /> Fit
+                </button>
                 <button
                   onClick={() => setSnapToCenter(!snapToCenter)}
-                  className={`text-[11px] font-semibold px-2 py-0.5 rounded transition-colors ${
-                    snapToCenter
-                      ? "bg-sky-50 text-sky-700 border border-sky-200"
-                      : "text-slate-500 hover:bg-slate-100"
+                  aria-pressed={snapToCenter}
+                  title="Smart snapping to page and other elements (hold Alt to bypass)"
+                  className={`inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-[12px] font-medium transition-colors ${
+                    snapToCenter ? "bg-pink-50 text-pink-700" : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
                   }`}
-                  title="Toggle Snap to Center Horizontal & Vertical Guides"
                 >
-                  Snap Guides: {snapToCenter ? "ON" : "OFF"}
+                  <Magnet size={14} /> Snap
                 </button>
+                <span className="mx-0.5 h-5 w-px bg-slate-200" />
+                <span className="hidden px-2 font-mono text-[11px] text-slate-500 md:inline">
+                  {isPortrait ? "A4 Portrait" : "A4 Landscape"} · {Math.round(tmplWidth)}×{Math.round(tmplHeight)}
+                </span>
               </div>
             </div>
           )}
         </div>
 
-        {/* Right Properties Panel (Numerical Precision Control) - 3 Columns */}
-        <div className="lg:col-span-3 bg-white border border-slate-200/90 rounded-2xl p-4 shadow-xs space-y-4">
+        {/* Inspector (always docked on wide screens, slides over on smaller ones when something is selected) */}
+        <aside
+          aria-label="Element properties"
+          className={`${
+            selectedEl ? "absolute inset-y-0 right-0 z-20 block shadow-2xl animate-inspector-in" : "hidden"
+          } w-[300px] shrink-0 space-y-4 overflow-y-auto border-l border-slate-200/70 bg-white/95 p-4 backdrop-blur-xl xl:static xl:block xl:shadow-none xl:animate-none`}
+        >
           <div className="flex items-center justify-between border-b border-slate-200 pb-2.5">
             <h2 className="text-xs font-bold uppercase tracking-wider text-slate-700">
               Element Properties
             </h2>
             {selectedEl && (
-              <span className="text-[10px] bg-sky-50 text-sky-700 border border-sky-200 px-2 py-0.5 rounded font-mono uppercase font-bold">
-                {selectedEl.type}
-              </span>
+              <div className="flex items-center gap-1.5">
+                <span className="text-[10px] bg-sky-50 text-sky-700 border border-sky-200 px-2 py-0.5 rounded font-mono uppercase font-bold">
+                  {selectedEl.type}
+                </span>
+                <button
+                  onClick={() => setSelectedElementId(null)}
+                  aria-label="Deselect"
+                  title="Deselect (Esc)"
+                  className="inline-flex h-6 w-6 items-center justify-center rounded-md text-slate-400 transition-colors hover:bg-slate-100 hover:text-slate-900"
+                >
+                  <X size={14} />
+                </button>
+              </div>
             )}
           </div>
 
           {!selectedEl ? (
-            <div className="text-center text-slate-400 py-16 space-y-2">
-              <Sliders size={32} className="mx-auto text-slate-300" />
-              <p className="text-xs font-medium text-slate-600">No element selected</p>
-              <p className="text-[11px] text-slate-400">
-                Click any field, line or badge on the canvas to customize position, typography, borders and auto-fit rules.
-              </p>
+            <div className="space-y-4">
+              <div className="rounded-[14px] border border-slate-200/80 bg-slate-50/70 p-3.5">
+                <div className="text-[10.5px] font-semibold uppercase tracking-wider text-slate-500">Page</div>
+                <div className="mt-1 text-[14px] font-semibold tracking-tight text-slate-900">
+                  {isPortrait ? "A4 Portrait" : "A4 Landscape"}
+                </div>
+                <div className="font-mono text-[11.5px] text-slate-500">
+                  {Math.round(tmplWidth)} × {Math.round(tmplHeight)} pt · {elements.length} element{elements.length === 1 ? "" : "s"}
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  onClick={applyAutoArrange}
+                  className="inline-flex h-9 items-center justify-center gap-1.5 rounded-[10px] border border-amber-200 bg-amber-50 text-[12px] font-medium text-amber-800 transition-colors hover:bg-amber-100"
+                >
+                  <Wand2 size={13} /> Auto layout
+                </button>
+                <button
+                  onClick={() => setShowUploadModal(true)}
+                  className="inline-flex h-9 items-center justify-center gap-1.5 rounded-[10px] border border-slate-200 bg-white text-[12px] font-medium text-slate-700 transition-colors hover:bg-slate-50"
+                >
+                  <Upload size={13} className="text-sky-600" /> Background
+                </button>
+              </div>
+              <div className="space-y-2 py-8 text-center">
+                <span className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-br from-sky-50 to-indigo-50 text-sky-600 ring-1 ring-sky-100">
+                  <MousePointer2 size={22} />
+                </span>
+                <p className="text-[13px] font-semibold text-slate-800">Nothing selected</p>
+                <p className="mx-auto max-w-[220px] text-[11.5px] leading-relaxed text-slate-500">
+                  Click a field, line or badge to edit it. Right-click for quick actions, drag to move — guides snap to the page and other elements.
+                </p>
+              </div>
+              <button
+                onClick={() => setShowShortcuts(true)}
+                className="flex w-full items-center justify-between rounded-[10px] border border-slate-200 bg-white px-3 py-2 text-[12px] font-medium text-slate-700 transition-colors hover:bg-slate-50"
+              >
+                <span className="inline-flex items-center gap-2">
+                  <Keyboard size={14} className="text-slate-400" /> Keyboard shortcuts
+                </span>
+                <kbd className="rounded border border-slate-200 bg-slate-50 px-1.5 font-mono text-[10px] text-slate-500">?</kbd>
+              </button>
             </div>
           ) : (
             <div className="space-y-4 text-xs">
@@ -2620,17 +2929,21 @@ export default function TemplateEditorPage() {
               </div>
             </div>
           )}
-        </div>
+        </aside>
       </div>
 
       {/* Upload Modal */}
       {showUploadModal && (
-        <div className="fixed inset-0 bg-slate-900/40 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-2xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+        <Portal>
+        <div
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-slate-950/45 p-4 backdrop-blur-md animate-backdrop-in dark:bg-black/60"
+          onMouseDown={(e) => e.target === e.currentTarget && setShowUploadModal(false)}
+        >
+          <div className="w-full max-w-md space-y-4 rounded-[22px] bg-white/95 p-6 shadow-[0_40px_120px_-30px_rgb(15_23_42/0.55)] ring-1 ring-black/5 backdrop-blur-2xl animate-window-in dark:bg-[var(--card-elevated)] dark:ring-white/10">
             <div className="flex items-center justify-between">
               <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
                 <Upload size={18} className="text-sky-600" />
-                Upload New Certificate Template
+                Upload New Template
               </h2>
               <button
                 onClick={() => setShowUploadModal(false)}
@@ -2652,6 +2965,31 @@ export default function TemplateEditorPage() {
             )}
 
             <form onSubmit={handleCreateNewTemplate} className="space-y-4">
+              <div>
+                <span className="block text-xs font-medium text-slate-700 mb-1">Document type</span>
+                <div className="grid grid-cols-2 gap-2" role="radiogroup" aria-label="Document type">
+                  {([
+                    ["certificate", "Certificate", "Issued on completion"],
+                    ["offer_letter", "Offer letter", "Sent when a student applies"],
+                  ] as const).map(([value, label, hint]) => (
+                    <button
+                      key={value}
+                      type="button"
+                      role="radio"
+                      aria-checked={newKind === value}
+                      onClick={() => setNewKind(value)}
+                      className={`rounded-lg border px-3 py-2 text-left transition-colors ${
+                        newKind === value
+                          ? "border-sky-500 bg-sky-50 ring-1 ring-sky-500"
+                          : "border-slate-200 bg-slate-50 hover:bg-white"
+                      }`}
+                    >
+                      <span className="block text-xs font-semibold text-slate-900">{label}</span>
+                      <span className="block text-[11px] text-slate-500">{hint}</span>
+                    </button>
+                  ))}
+                </div>
+              </div>
               <div>
                 <label className="block text-xs font-medium text-slate-700 mb-1">Template Title</label>
                 <input
@@ -2704,7 +3042,45 @@ export default function TemplateEditorPage() {
             </form>
           </div>
         </div>
+        </Portal>
       )}
+
+      {ctxMenu && selectedEl && (
+        <ContextMenu
+          x={ctxMenu.x}
+          y={ctxMenu.y}
+          onClose={() => setCtxMenu(null)}
+          items={[
+            { label: "Copy", icon: <Copy size={14} />, shortcut: "Ctrl+C", onSelect: copySelectedElement },
+            { label: "Cut", icon: <Scissors size={14} />, shortcut: "Ctrl+X", onSelect: cutSelectedElement },
+            { label: "Paste", icon: <ClipboardPaste size={14} />, shortcut: "Ctrl+V", onSelect: pasteElement, disabled: !clipboard },
+            { label: "Duplicate", icon: <Plus size={14} />, shortcut: "Ctrl+D", onSelect: duplicateSelectedElement },
+            { type: "separator" },
+            { label: "Bring to front", icon: <BringToFront size={14} />, shortcut: "Ctrl+Shift+]", onSelect: bringElementToFront },
+            { label: "Bring forward", icon: <ArrowUp size={14} />, shortcut: "Ctrl+]", onSelect: bringElementForward },
+            { label: "Send backward", icon: <ArrowDown size={14} />, shortcut: "Ctrl+[", onSelect: sendElementBackward },
+            { label: "Send to back", icon: <SendToBack size={14} />, shortcut: "Ctrl+Shift+[", onSelect: sendElementToBack },
+            { type: "separator" },
+            { label: "Center horizontally", icon: <AlignCenter size={14} />, onSelect: alignSelectedCenterHorizontal },
+            { label: "Center vertically", icon: <AlignJustify size={14} className="rotate-90" />, onSelect: alignSelectedCenterVertical },
+            { type: "separator" },
+            {
+              label: selectedEl.locked ? "Unlock" : "Lock",
+              icon: selectedEl.locked ? <Unlock size={14} /> : <Lock size={14} />,
+              shortcut: "Ctrl+Shift+L",
+              onSelect: toggleElementLock,
+            },
+            {
+              label: selectedEl.hidden ? "Show" : "Hide",
+              icon: selectedEl.hidden ? <Eye size={14} /> : <EyeOff size={14} />,
+              onSelect: toggleElementHide,
+            },
+            { type: "separator" },
+            { label: "Delete", icon: <Trash2 size={14} />, shortcut: "Del", danger: true, onSelect: deleteSelectedElement },
+          ]}
+        />
+      )}
+      <ShortcutsSheet open={showShortcuts} onClose={() => setShowShortcuts(false)} />
     </div>
   );
 }

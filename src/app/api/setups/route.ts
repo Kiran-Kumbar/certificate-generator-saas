@@ -1,136 +1,125 @@
+import { runOnce } from "@/lib/once";
 import { NextResponse } from "next/server";
-import { dbConnect } from "@/lib/mongodb";
-import { CertificateSetup, Template, User } from "@/models";
-import { verifyAuthToken } from "@/lib/auth";
+import mongoose from "mongoose";
+import { CertificateSetup, Program, Template, type DocumentKind } from "@/models";
+import { ApiError, apiError, isValidObjectId, requireSession } from "@/lib/tenant";
+import { ensureStarterKit, isSoftmuskTenant } from "@/services/starter-kit";
+
+type SetupVariable = { key: string; label: string; type: string; required: boolean };
+
+function parseKind(value: unknown): DocumentKind {
+  return value === "offer_letter" ? "offer_letter" : "certificate";
+}
+
+function cleanVariables(raw: unknown): SetupVariable[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: SetupVariable[] = [];
+  for (const v of raw as Array<Record<string, unknown>>) {
+    const key = String(v?.key || "")
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9_]+/g, "_")
+      .replace(/^_+|_+$/g, "");
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      key,
+      label: String(v?.label || key).trim() || key,
+      type: String(v?.type || "text"),
+      required: v?.required !== false,
+    });
+  }
+  return out;
+}
+
+async function assertTemplateInTenant(templateId: unknown, institutionId: mongoose.Types.ObjectId) {
+  if (!isValidObjectId(templateId)) throw new ApiError(400, "Choose a design for this setup");
+  const exists = await Template.exists({ _id: templateId, institutionId });
+  if (!exists) throw new ApiError(400, "Selected design was not found in this workspace");
+}
 
 export async function POST(req: Request) {
   try {
-    await dbConnect();
-    const auth = verifyAuthToken(req);
-    if (!auth) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    const session = await requireSession(req, { roles: ["super_admin", "admin", "staff"] });
+    const body = await req.json();
+    const name = String(body.name || "").trim();
+    const programText = String(body.programText || "").trim();
 
-    let user = await User.findById(auth.userId);
-    if (!user && auth.email) {
-      user = await User.findOne({ email: auth.email });
-    }
-    if (!user) {
-      user = await User.findOne();
-    }
-    if (!user || !user.institutionId) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const institutionId = (user.institutionId as any)?._id || user.institutionId;
-
-    const { name, templateId, programText, variables, folderRule } = await req.json();
-
-    if (!name || !templateId || !programText) {
-      return NextResponse.json({ error: "Name, templateId, and programText are required" }, { status: 400 });
-    }
+    if (!name) throw new ApiError(400, "Setup name is required");
+    await assertTemplateInTenant(body.templateId, session.institutionId);
 
     const setup = await CertificateSetup.create({
-      institutionId,
+      institutionId: session.institutionId,
       name,
-      templateId,
-      programText,
-      variables: variables || [],
-      folderRule: folderRule || "/{{year}}/{{program}}",
-      createdBy: user._id,
+      kind: parseKind(body.kind),
+      templateId: body.templateId,
+      programText: programText || " ",
+      variables: cleanVariables(body.variables),
+      folderRule: body.folderRule || "/{{year}}/{{program}}",
+      createdBy: session.userId,
     });
 
     return NextResponse.json({ success: true, setup });
   } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : "Certificate Setup creation error";
-    return NextResponse.json({ error: errorMsg }, { status: 500 });
+    return apiError(err, "Document setup creation error");
   }
 }
 
 export async function PUT(req: Request) {
   try {
-    await dbConnect();
-    const auth = verifyAuthToken(req);
-    if (!auth) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    const session = await requireSession(req, { roles: ["super_admin", "admin", "staff"] });
+    const body = await req.json();
+    if (!isValidObjectId(body.id)) throw new ApiError(400, "Setup ID is required");
 
-    let user = await User.findById(auth.userId);
-    if (!user && auth.email) {
-      user = await User.findOne({ email: auth.email });
-    }
-    if (!user) {
-      user = await User.findOne();
-    }
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const institutionId = (user?.institutionId as any)?._id || user?.institutionId || auth.institutionId;
-
-    const { id, name, templateId, programText, variables } = await req.json();
-
-    if (!id) {
-      return NextResponse.json({ error: "Setup ID is required" }, { status: 400 });
+    const update: Record<string, unknown> = {};
+    if (typeof body.name === "string" && body.name.trim()) update.name = body.name.trim();
+    if (typeof body.programText === "string") update.programText = body.programText.trim() || " ";
+    if (body.variables !== undefined) update.variables = cleanVariables(body.variables);
+    if (body.kind !== undefined) update.kind = parseKind(body.kind);
+    if (typeof body.folderRule === "string") update.folderRule = body.folderRule;
+    if (body.templateId !== undefined) {
+      await assertTemplateInTenant(body.templateId, session.institutionId);
+      update.templateId = body.templateId;
     }
 
     const setup = await CertificateSetup.findOneAndUpdate(
-      { _id: id, institutionId },
-      { name, templateId, programText, variables },
+      { _id: body.id, institutionId: session.institutionId },
+      { $set: update },
       { new: true }
     );
-
-    if (!setup) {
-      return NextResponse.json({ error: "Setup not found" }, { status: 404 });
-    }
+    if (!setup) throw new ApiError(404, "Setup not found");
 
     return NextResponse.json({ success: true, setup });
   } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : "Update setup error";
-    return NextResponse.json({ error: errorMsg }, { status: 500 });
+    return apiError(err, "Update setup error");
   }
 }
 
 export async function DELETE(req: Request) {
   try {
-    await dbConnect();
-    const auth = verifyAuthToken(req);
-    if (!auth) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    const session = await requireSession(req, { roles: ["super_admin", "admin"] }); // deleting is admin-only, like applications/programs/assets
+    const id = new URL(req.url).searchParams.get("id");
+    if (!isValidObjectId(id)) throw new ApiError(400, "Setup ID required");
 
-    let user = await User.findById(auth.userId);
-    if (!user && auth.email) {
-      user = await User.findOne({ email: auth.email });
-    }
-    if (!user) {
-      user = await User.findOne();
-    }
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const institutionId = (user?.institutionId as any)?._id || user?.institutionId || auth.institutionId;
-
-    const { searchParams } = new URL(req.url);
-    const id = searchParams.get("id");
-
-    if (!id) {
-      return NextResponse.json({ error: "Setup ID required" }, { status: 400 });
+    const usedBy = await Program.countDocuments({
+      institutionId: session.institutionId,
+      $or: [{ offerSetupId: id }, { certificateSetupId: id }],
+    });
+    if (usedBy > 0) {
+      throw new ApiError(409, `This setup is linked to ${usedBy} program${usedBy === 1 ? "" : "s"}. Unlink it first.`);
     }
 
-    await CertificateSetup.deleteOne({ _id: id, institutionId });
+    const result = await CertificateSetup.deleteOne({ _id: id, institutionId: session.institutionId });
+    if (result.deletedCount === 0) throw new ApiError(404, "Setup not found");
     return NextResponse.json({ success: true });
   } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : "Delete setup error";
-    return NextResponse.json({ error: errorMsg }, { status: 500 });
+    return apiError(err, "Delete setup error");
   }
 }
 
-export async function GET(req: Request) {
-  try {
-    await dbConnect();
-    const auth = verifyAuthToken(req);
-    if (!auth) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-
-    let user = await User.findById(auth.userId);
-    if (!user && auth.email) {
-      user = await User.findOne({ email: auth.email });
-    }
-    if (!user) {
-      user = await User.findOne();
-    }
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const institutionId = (user?.institutionId as any)?._id || user?.institutionId || auth.institutionId;
-
-    const allTemplates = await Template.find({ institutionId }).sort({ createdAt: -1 });
+async function seedSoftmuskSetups(institutionId: mongoose.Types.ObjectId, userId: mongoose.Types.ObjectId) {
+  const allTemplates = await Template.find({ institutionId }).sort({ createdAt: -1 });
 
     const DEFAULT_SETUPS_CONFIG = [
       {
@@ -180,61 +169,66 @@ export async function GET(req: Request) {
       },
     ];
 
-    for (const setupCfg of DEFAULT_SETUPS_CONFIG) {
-      const matchingTmpl =
-        allTemplates.find((t) => t.name.includes(setupCfg.templateMatch)) || allTemplates[0];
+  for (const setupCfg of DEFAULT_SETUPS_CONFIG) {
+    const matchingTmpl =
+      allTemplates.find((t) => t.name.includes(setupCfg.templateMatch)) || allTemplates[0];
+    if (!matchingTmpl) continue;
 
-      if (matchingTmpl) {
-        const existing = await CertificateSetup.findOne({
-          institutionId,
-          $or: [
-            { name: setupCfg.name },
-            ...(setupCfg.name.includes("Internship Program")
-              ? [{ name: "Softmusk Internship Program" }]
-              : []),
-          ],
-        });
+    const existing = await CertificateSetup.findOne({
+      institutionId,
+      $or: [
+        { name: setupCfg.name },
+        ...(setupCfg.name.includes("Internship Program") ? [{ name: "Softmusk Internship Program" }] : []),
+      ],
+    });
 
-        if (!existing) {
-          await CertificateSetup.create({
-            institutionId,
-            name: setupCfg.name,
-            templateId: matchingTmpl._id,
-            programText: setupCfg.programText,
-            variables: setupCfg.variables,
-            folderRule: "/{{year}}/{{program}}",
-            createdBy: user?._id || auth.userId,
-          });
-        } else {
-          // Keep templateId mapped to the correct template and update program text
-          const needsUpdate =
-            !existing.templateId ||
-            String(existing.templateId) !== String(matchingTmpl._id) ||
-            existing.name !== setupCfg.name;
-          if (needsUpdate) {
-            await CertificateSetup.updateOne(
-              { _id: existing._id },
-              {
-                $set: {
-                  name: setupCfg.name,
-                  templateId: matchingTmpl._id,
-                  programText: setupCfg.programText,
-                  variables: setupCfg.variables,
-                },
-              }
-            );
-          }
-        }
-      }
+    if (!existing) {
+      await CertificateSetup.create({
+        institutionId,
+        name: setupCfg.name,
+        kind: "certificate",
+        templateId: matchingTmpl._id,
+        programText: setupCfg.programText,
+        variables: setupCfg.variables,
+        folderRule: "/{{year}}/{{program}}",
+        createdBy: userId,
+      });
+      continue;
     }
 
-    const setups = await CertificateSetup.find({ institutionId })
-      .populate("templateId")
+    // Repair only broken links; never undo a design the user picked on purpose.
+    const linkedOk =
+      existing.templateId && allTemplates.some((t) => String(t._id) === String(existing.templateId));
+    if (!linkedOk || existing.name !== setupCfg.name) {
+      await CertificateSetup.updateOne(
+        { _id: existing._id },
+        { $set: { name: setupCfg.name, ...(linkedOk ? {} : { templateId: matchingTmpl._id }) } }
+      );
+    }
+  }
+}
+
+export async function GET(req: Request) {
+  try {
+    const session = await requireSession(req);
+    const institutionId = session.institutionId;
+
+    if (isSoftmuskTenant(session.institution)) {
+      await runOnce(`softmusk-setups:${institutionId}`, () => seedSoftmuskSetups(institutionId, session.userId));
+    }
+    await ensureStarterKit(session.institution, session.userId);
+
+    const kindParam = new URL(req.url).searchParams.get("kind");
+    const filter: Record<string, unknown> = { institutionId };
+    if (kindParam === "offer_letter") filter.kind = "offer_letter";
+    else if (kindParam === "certificate") filter.kind = { $ne: "offer_letter" };
+
+    const setups = await CertificateSetup.find(filter)
+      .populate({ path: "templateId", match: { institutionId } })
       .sort({ createdAt: -1 });
 
     return NextResponse.json({ success: true, setups });
   } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : "Fetch certificate setups error";
-    return NextResponse.json({ error: errorMsg }, { status: 500 });
+    return apiError(err, "Fetch document setups error");
   }
 }

@@ -71,6 +71,22 @@ export async function uploadToCloudinary(
   });
 }
 
+const MAX_INLINE_IMAGE = 5 * 1024 * 1024;
+
+/**
+ * Turn an inline `data:image/...` URL into a stored file so large blobs never live in
+ * MongoDB documents. Other URLs are returned unchanged.
+ */
+export async function persistInlineImage(url: string, folder: string, filename?: string): Promise<string> {
+  if (!url || !url.startsWith("data:image/")) return url;
+  const match = url.match(/^data:image\/(png|jpe?g|webp);base64,(.+)$/i);
+  if (!match) throw new Error("Unsupported image format. Use PNG, JPG or WEBP.");
+  const buffer = Buffer.from(match[2], "base64");
+  if (buffer.length > MAX_INLINE_IMAGE) throw new Error("Image must be under 5 MB");
+  const stored = await uploadToCloudinary(buffer, { folder, filename, resourceType: "image" });
+  return stored.url;
+}
+
 export function extractCloudinaryPublicId(url: string, resourceType: "image" | "raw"): string | null {
   try {
     if (!url || url.startsWith("data:")) return null;

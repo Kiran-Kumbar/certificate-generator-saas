@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, useEffect } from "react";
+import { cachedFetch, isCached, peekJSON } from "@/lib/client-cache";
 import {
   Layers,
   Calendar,
@@ -18,6 +19,7 @@ import {
 import Link from "next/link";
 import { useToast } from "@/components/ui/toast";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useConfirm } from "@/components/ui/kit";
 
 interface TemplateItem {
   _id: string;
@@ -37,15 +39,18 @@ interface TemplateItem {
 
 export default function SavedDesignsPage() {
   const { success, error, info } = useToast();
-  const [templates, setTemplates] = useState<TemplateItem[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [askConfirm, confirmDialog] = useConfirm();
+  const [templates, setTemplates] = useState<TemplateItem[]>(
+    () => peekJSON<{ templates?: TemplateItem[] }>("/api/templates")?.templates ?? []
+  );
+  const [loading, setLoading] = useState(() => !isCached("/api/templates"));
   const [searchQuery, setSearchQuery] = useState("");
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
   const fetchTemplates = async () => {
     try {
-      setLoading(true);
-      const res = await fetch("/api/templates");
+      setLoading(!isCached("/api/templates"));
+      const res = await cachedFetch("/api/templates");
       const data = await res.json();
       if (data.templates) {
         setTemplates(data.templates);
@@ -64,13 +69,13 @@ export default function SavedDesignsPage() {
   }, []);
 
   const handleDeleteTemplate = async (tmplId: string, tmplName: string) => {
-    if (
-      !confirm(
-        `Are you sure you want to delete template "${tmplName}"?\n\nThis will remove it from your workspace. Setups using this template should be updated.`
-      )
-    ) {
-      return;
-    }
+    const ok = await askConfirm({
+      title: `Delete "${tmplName}"?`,
+      message: "It's removed from your workspace. Setups that use this design will need a new one.",
+      confirmLabel: "Delete",
+      tone: "danger",
+    });
+    if (!ok) return;
 
     setDeletingId(tmplId);
     try {
@@ -221,7 +226,7 @@ export default function SavedDesignsPage() {
                     <img
                       src={tmpl.backgroundUrl}
                       alt={tmpl.name}
-                      className="w-full h-full object-contain rounded shadow-xs group-hover:scale-[1.02] transition-transform duration-200"
+                      className="light-island w-full h-full object-contain rounded shadow-xs group-hover:scale-[1.02] transition-transform duration-200"
                     />
                   ) : (
                     <div className="text-slate-400 flex flex-col items-center gap-1.5">
@@ -311,6 +316,7 @@ export default function SavedDesignsPage() {
           })}
         </div>
       )}
+      {confirmDialog}
     </div>
   );
 }

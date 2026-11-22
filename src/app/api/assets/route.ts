@@ -1,47 +1,36 @@
 import { NextResponse } from "next/server";
-import { dbConnect } from "@/lib/mongodb";
-import { Asset, User } from "@/models";
-import { uploadToCloudinary } from "@/services/storage";
-import { verifyAuthToken } from "@/lib/auth";
+import { Asset } from "@/models";
+import { deleteFromCloudinary, uploadToCloudinary } from "@/services/storage";
+import { ApiError, apiError, isValidObjectId, requireSession } from "@/lib/tenant";
 
 type AssetType = "logo" | "signature" | "stamp" | "seal" | "watermark" | "other";
+const ALLOWED_TYPES: AssetType[] = ["logo", "signature", "stamp", "seal", "watermark", "other"];
+const ALLOWED_MIME = /^image\/(png|jpe?g|webp|svg\+xml)$/;
+const MAX_BYTES = 8 * 1024 * 1024;
+const ROLES = { roles: ["super_admin", "admin", "staff"] as ("super_admin" | "admin" | "staff")[] };
 
 export async function POST(req: Request) {
   try {
-    await dbConnect();
-    const auth = verifyAuthToken(req);
-
-    let user = auth ? await User.findById(auth.userId) : null;
-    if (!user && auth?.email) {
-      user = await User.findOne({ email: auth.email });
-    }
-    if (!user) {
-      user = await User.findOne();
-    }
-    if (!user || !user.institutionId) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
+    const session = await requireSession(req, ROLES);
 
     const formData = await req.formData();
-    const file = formData.get("file") as File;
-    const name = (formData.get("name") as string) || file?.name || "Asset";
-    const rawType = (formData.get("type") as string) || "logo";
+    const file = formData.get("file");
+    if (!(file instanceof File)) throw new ApiError(400, "No file provided");
+    if (!ALLOWED_MIME.test(file.type)) throw new ApiError(415, "Upload a PNG, JPG, WEBP or SVG image.");
+    if (file.size > MAX_BYTES) throw new ApiError(413, "Image is larger than 8 MB.");
 
-    const allowedTypes: AssetType[] = ["logo", "signature", "stamp", "seal", "watermark", "other"];
-    const type: AssetType = allowedTypes.includes(rawType as AssetType) ? (rawType as AssetType) : "logo";
+    const name = String(formData.get("name") || file.name || "Asset").slice(0, 120);
+    const rawType = String(formData.get("type") || "logo");
+    const type: AssetType = ALLOWED_TYPES.includes(rawType as AssetType) ? (rawType as AssetType) : "logo";
 
-    if (!file) {
-      return NextResponse.json({ error: "No file provided" }, { status: 400 });
-    }
-
-    const arrayBuffer = await file.arrayBuffer();
-    const buffer = Buffer.from(arrayBuffer);
-
-    const folder = `institutions/${user.institutionId}/assets`;
-    const uploadResult = await uploadToCloudinary(buffer, { folder, resourceType: "auto" });
+    const buffer = Buffer.from(await file.arrayBuffer());
+    const uploadResult = await uploadToCloudinary(buffer, {
+      folder: `institutions/${session.institutionId}/assets`,
+      resourceType: "image",
+    });
 
     const asset = await Asset.create({
-      institutionId: user.institutionId,
+      institutionId: session.institutionId,
       name,
       type,
       cloudinaryPublicId: uploadResult.storageKey,
@@ -50,36 +39,40 @@ export async function POST(req: Request) {
       bytes: uploadResult.bytes,
       width: uploadResult.width,
       height: uploadResult.height,
-      createdBy: user._id,
+      createdBy: session.userId,
     });
 
     return NextResponse.json({ success: true, asset });
   } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : "Asset upload error";
-    return NextResponse.json({ error: errorMsg }, { status: 500 });
+    return apiError(err, "Asset upload error");
   }
 }
 
 export async function GET(req: Request) {
   try {
-    await dbConnect();
-    const auth = verifyAuthToken(req);
-
-    let user = auth ? await User.findById(auth.userId) : null;
-    if (!user && auth?.email) {
-      user = await User.findOne({ email: auth.email });
-    }
-    if (!user) {
-      user = await User.findOne();
-    }
-
-    const institutionId = user?.institutionId;
-    const query = institutionId ? { institutionId } : {};
-    const assets = await Asset.find(query).sort({ createdAt: -1 });
-
+    const session = await requireSession(req, ROLES);
+    const assets = await Asset.find({ institutionId: session.institutionId }).sort({ createdAt: -1 });
     return NextResponse.json({ success: true, assets });
   } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : "Fetch assets error";
-    return NextResponse.json({ error: errorMsg }, { status: 500 });
+    return apiError(err, "Fetch assets error");
+  }
+}
+
+/** Delete an asset from the library (templates already using its URL keep their copy). */
+export async function DELETE(req: Request) {
+  try {
+    const session = await requireSession(req, { roles: ["super_admin", "admin"] });
+    const id = new URL(req.url).searchParams.get("id");
+    if (!isValidObjectId(id)) throw new ApiError(400, "Asset id required");
+
+    const asset = await Asset.findOneAndDelete({ _id: id, institutionId: session.institutionId });
+    if (!asset) throw new ApiError(404, "Asset not found");
+
+    if (asset.cloudinaryPublicId && !String(asset.url || "").startsWith("data:")) {
+      await deleteFromCloudinary(asset.cloudinaryPublicId, "image").catch(() => false);
+    }
+    return NextResponse.json({ success: true });
+  } catch (err: unknown) {
+    return apiError(err, "Delete asset error");
   }
 }

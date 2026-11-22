@@ -1,6 +1,7 @@
 "use client";
 
-import { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo } from "react";
+import { cachedFetch, isCached, peekJSON } from "@/lib/client-cache";
 import {
   Award,
   FileText,
@@ -40,6 +41,10 @@ import { formatStudentNameWithSalutation } from "@/lib/recipient-data";
 import { elementBaseStyle, resolveElementMarkup } from "@/lib/element-markup";
 import { buildExportPaths, certificateCollege, ExportGroupBy, safeFileSegment } from "@/lib/export-naming";
 import { RichTextView } from "@/components/editor/RichTextView";
+import { ConfirmDialog, Portal } from "@/components/ui/kit";
+import { DatePicker } from "@/components/ui/date-picker";
+import { SearchableSelect } from "@/components/ui/searchable-select";
+import { DocumentPreview, type PreviewDoc } from "@/components/ui/document-preview";
 
 interface SetupVariable {
   key: string;
@@ -63,6 +68,10 @@ interface Setup {
   };
 }
 
+/** Row action segment inside the Inspect · Edit · PDF group. */
+const rowSeg =
+  "group inline-flex h-7 items-center gap-1.5 rounded-[8px] px-2.5 text-[12px] font-medium text-slate-700 transition-colors hover:bg-slate-100 hover:text-slate-900 focus:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/50";
+
 interface CertificateItem {
   _id: string;
   certificateId?: string;
@@ -77,6 +86,7 @@ interface CertificateItem {
   lastEmailedTo?: string;
   lastEmailedAt?: string;
   createdAt?: string;
+  documentType?: "certificate" | "offer_letter";
   batchId?: { _id: string; name?: string; createdAt?: string } | string | null;
   setupId?: { _id: string; name?: string } | string | null;
 }
@@ -152,20 +162,23 @@ interface PreflightRow {
 
 export default function CertificatesPage() {
   const { success, error, info } = useToast();
-  const [certificates, setCertificates] = useState<CertificateItem[]>([]);
-  const [setups, setSetups] = useState<Setup[]>([]);
+  const [certificates, setCertificates] = useState<CertificateItem[]>(
+    () => peekJSON<{ certificates?: CertificateItem[] }>("/api/certificates?type=all")?.certificates ?? []
+  );
+  const [setups, setSetups] = useState<Setup[]>(() => peekJSON<{ setups?: Setup[] }>("/api/setups")?.setups ?? []);
   const [activeTab, setActiveTab] = useState<"library" | "individual" | "excel">("library");
-  const [loadingData, setLoadingData] = useState(true);
+  const [loadingData, setLoadingData] = useState(() => !isCached("/api/certificates?type=all", "/api/setups"));
 
   // Search & Filter State
   const [searchQuery, setSearchQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<"all" | "issued" | "revoked">("all");
+  const [docTypeFilter, setDocTypeFilter] = useState<"all" | "certificate" | "offer_letter">("all");
   const [batchFilter, setBatchFilter] = useState("all");
   const [collegeFilter, setCollegeFilter] = useState("all");
   const [dateFrom, setDateFrom] = useState("");
   const [dateTo, setDateTo] = useState("");
   const [sortMode, setSortMode] = useState<SortMode>("newest");
-  const [batches, setBatches] = useState<BatchItem[]>([]);
+  const [batches, setBatches] = useState<BatchItem[]>(() => peekJSON<{ batches?: BatchItem[] }>("/api/batches")?.batches ?? []);
 
   // Selection & Export State
   const [selectedCertIds, setSelectedCertIds] = useState<string[]>([]);
@@ -199,6 +212,8 @@ export default function CertificatesPage() {
 
   // Quick Inspect & Email Dispatch Modals (Enterprise features inspired by Daylink)
   const [inspectCert, setInspectCert] = useState<CertificateItem | null>(null);
+  const [previewDoc, setPreviewDoc] = useState<PreviewDoc | null>(null);
+  const closePreview = React.useCallback(() => setPreviewDoc(null), []);
   const [emailModalCert, setEmailModalCert] = useState<CertificateItem | null>(null);
   const [emailRecipient, setEmailRecipient] = useState("");
   const [sendingEmail, setSendingEmail] = useState(false);
@@ -213,6 +228,26 @@ export default function CertificatesPage() {
   // Edit Preflight Row Modal State
   const [editPreflightIndex, setEditPreflightIndex] = useState<number | null>(null);
   const [editPreflightRowData, setEditPreflightRowData] = useState<Record<string, string>>({});
+
+  // Page popups: Esc closes the top one and the page behind stops scrolling.
+  const anyPopupOpen = !!(inspectCert || emailModalCert || editCert || editPreflightIndex !== null);
+  useEffect(() => {
+    if (!anyPopupOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || document.querySelector('[role="dialog"]')) return; // a confirm sheet handles its own Esc
+      if (editPreflightIndex !== null) setEditPreflightIndex(null);
+      else if (editCert) setEditCert(null);
+      else if (emailModalCert) setEmailModalCert(null);
+      else setInspectCert(null);
+    };
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.body.style.overflow = prev;
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [anyPopupOpen, inspectCert, emailModalCert, editCert, editPreflightIndex]);
 
   useEffect(() => {
     if (editCert) {
@@ -232,12 +267,12 @@ export default function CertificatesPage() {
   }, [editCert]);
 
   const fetchData = async () => {
-    setLoadingData(true);
+    setLoadingData(!isCached("/api/certificates?type=all", "/api/setups"));
     try {
       const [certsRes, setupsRes, batchesRes] = await Promise.all([
-        fetch("/api/certificates", { cache: "no-store" }),
-        fetch("/api/setups", { cache: "no-store" }),
-        fetch("/api/batches", { cache: "no-store" }).catch(() => null),
+        cachedFetch("/api/certificates?type=all"),
+        cachedFetch("/api/setups"),
+        cachedFetch("/api/batches").catch(() => null),
       ]);
       const certsData = await certsRes.json();
       const setupsData = await setupsRes.json();
@@ -414,7 +449,12 @@ export default function CertificatesPage() {
         body: JSON.stringify({ to: emailRecipient }),
       });
       const data = await res.json();
-      if (res.ok) {
+      if (res.ok && data.sent === false && data.mailto) {
+        window.location.href = data.mailto;
+        setEmailFeedback(data.message || "Opening your mail app…");
+        success("Message prepared in your mail app.", "Ready to send");
+        fetchData();
+      } else if (res.ok) {
         setEmailFeedback(`Certificate successfully dispatched to ${emailRecipient}!`);
         success(`Certificate dispatched to ${emailRecipient}!`, "Email Delivered");
         fetchData();
@@ -659,8 +699,29 @@ export default function CertificatesPage() {
     }
   };
 
+  // Apple-style confirm sheet instead of the browser's native confirm().
+  const [confirmState, setConfirmState] = useState<{
+    title: string;
+    message: React.ReactNode;
+    confirmLabel: string;
+    tone: "primary" | "danger";
+    resolve: (ok: boolean) => void;
+  } | null>(null);
+  const askConfirm = (opts: { title: string; message: React.ReactNode; confirmLabel: string; tone?: "primary" | "danger" }) =>
+    new Promise<boolean>((resolve) => setConfirmState({ tone: "primary", ...opts, resolve }));
+  const settleConfirm = (ok: boolean) => {
+    confirmState?.resolve(ok);
+    setConfirmState(null);
+  };
+
   const handleRevoke = async (certId: string) => {
-    if (!confirm("Are you sure you want to revoke this certificate? Public QR verification will display 'REVOKED'.")) return;
+    const ok = await askConfirm({
+      title: "Revoke certificate?",
+      message: "Anyone scanning its QR code or opening the verification link will see it marked REVOKED.",
+      confirmLabel: "Revoke",
+      tone: "danger",
+    });
+    if (!ok) return;
     try {
       const res = await fetch(`/api/certificates/${certId}/revoke`, { method: "POST" });
       if (res.ok) {
@@ -676,7 +737,13 @@ export default function CertificatesPage() {
   };
 
   const handleDelete = async (certId: string, certNumber: string) => {
-    if (!confirm(`Permanently delete certificate ${certNumber}?\n\nThis will remove it from the database AND delete the PDF and PNG from Cloudinary storage.\n\nThis action CANNOT be undone.`)) return;
+    const ok = await askConfirm({
+      title: `Delete ${certNumber}?`,
+      message: "The record and its stored PDF and PNG files are removed permanently. This can't be undone.",
+      confirmLabel: "Delete permanently",
+      tone: "danger",
+    });
+    if (!ok) return;
     try {
       const res = await fetch(`/api/certificates/${certId}`, { method: "DELETE" });
       if (res.ok) {
@@ -701,7 +768,7 @@ export default function CertificatesPage() {
         ? "Permanently delete 1 selected certificate?\n\nThis will remove the record from the database AND delete the generated PDF and PNG files from Cloudinary storage.\n\nThis action CANNOT be undone."
         : `Permanently delete ${count} selected certificates?\n\nThis will remove all ${count} records from the database AND delete all their generated PDFs and PNGs from Cloudinary storage.\n\nThis action CANNOT be undone.`;
 
-    if (!confirm(confirmMessage)) return;
+    if (!(await askConfirm({ title: count === 1 ? "Delete 1 certificate?" : `Delete ${count} certificates?`, message: confirmMessage, confirmLabel: "Delete permanently", tone: "danger" }))) return;
 
     setDeletingBulk(true);
     try {
@@ -885,6 +952,8 @@ export default function CertificatesPage() {
           .toLowerCase();
         if (!haystack.includes(q)) return false;
       }
+      if (docTypeFilter === "offer_letter" && cert.documentType !== "offer_letter") return false;
+      if (docTypeFilter === "certificate" && cert.documentType === "offer_letter") return false;
       if (statusFilter === "revoked" && cert.status !== "revoked") return false;
       if (statusFilter === "issued" && cert.status === "revoked") return false;
       if (batchFilter !== "all") {
@@ -923,11 +992,12 @@ export default function CertificatesPage() {
           return time(b) - time(a) || byNumber(b, a);
       }
     });
-  }, [certificates, batches, searchQuery, statusFilter, batchFilter, collegeFilter, dateFrom, dateTo, sortMode]);
+  }, [certificates, batches, searchQuery, docTypeFilter, statusFilter, batchFilter, collegeFilter, dateFrom, dateTo, sortMode]);
 
   const filtersActive =
     !!searchQuery.trim() ||
     statusFilter !== "all" ||
+    docTypeFilter !== "all" ||
     batchFilter !== "all" ||
     collegeFilter !== "all" ||
     !!dateFrom ||
@@ -936,6 +1006,7 @@ export default function CertificatesPage() {
   const resetFilters = () => {
     setSearchQuery("");
     setStatusFilter("all");
+    setDocTypeFilter("all");
     setBatchFilter("all");
     setCollegeFilter("all");
     setDateFrom("");
@@ -1178,72 +1249,77 @@ export default function CertificatesPage() {
             }
             filters={
               <div className="flex flex-wrap items-center gap-2">
-                <select
+                <SearchableSelect
+                  size="sm"
                   value={batchFilter}
-                  onChange={(e) => applyFilter(setBatchFilter)(e.target.value)}
+                  onChange={(v) => applyFilter(setBatchFilter)(v)}
                   title="Filter by Excel upload"
-                  className="max-w-[220px] bg-white border border-slate-300 text-slate-700 px-3 py-2 text-xs rounded-lg focus:outline-none focus:border-sky-500 cursor-pointer"
-                >
-                  <option value="all">All Excel Uploads</option>
-                  {batchOptions.map((b) => (
-                    <option key={b.id} value={b.id}>
-                      {b.name} ({b.count})
-                    </option>
-                  ))}
-                  {singleIssuedCount > 0 && <option value={SINGLE_ISSUED}>Single Entry ({singleIssuedCount})</option>}
-                </select>
-                <select
+                  aria-label="Filter by Excel upload"
+                  searchPlaceholder="Search uploads…"
+                  className="w-auto max-w-[220px]"
+                  options={[
+                    { value: "all", label: "All Excel Uploads" },
+                    ...batchOptions.map((b) => ({ value: b.id, label: `${b.name} (${b.count})` })),
+                    ...(singleIssuedCount > 0 ? [{ value: SINGLE_ISSUED, label: `Single Entry (${singleIssuedCount})` }] : []),
+                  ]}
+                />
+                <SearchableSelect
+                  size="sm"
                   value={collegeFilter}
-                  onChange={(e) => applyFilter(setCollegeFilter)(e.target.value)}
+                  onChange={(v) => applyFilter(setCollegeFilter)(v)}
                   title="Filter by school / college"
-                  className="max-w-[220px] bg-white border border-slate-300 text-slate-700 px-3 py-2 text-xs rounded-lg focus:outline-none focus:border-sky-500 cursor-pointer"
-                >
-                  <option value="all">All Schools / Colleges</option>
-                  {collegeOptions.map((c) => (
-                    <option key={c.name.toLowerCase()} value={c.name.toLowerCase()}>
-                      {c.name} ({c.count})
-                    </option>
-                  ))}
-                </select>
-                <select
+                  aria-label="Filter by school / college"
+                  searchPlaceholder="Search schools / colleges…"
+                  className="w-auto max-w-[220px]"
+                  options={[
+                    { value: "all", label: "All Schools / Colleges" },
+                    ...collegeOptions.map((c) => ({ value: c.name.toLowerCase(), label: `${c.name} (${c.count})` })),
+                  ]}
+                />
+                <SearchableSelect
+                  size="sm"
+                  value={docTypeFilter}
+                  onChange={(v) => applyFilter(setDocTypeFilter)(v as "all" | "certificate" | "offer_letter")}
+                  aria-label="Document type"
+                  className="w-auto"
+                  options={[
+                    { value: "all", label: "All Documents" },
+                    { value: "certificate", label: "Certificates" },
+                    { value: "offer_letter", label: "Offer Letters" },
+                  ]}
+                />
+                <SearchableSelect
+                  size="sm"
                   value={statusFilter}
-                  onChange={(e) => applyFilter(setStatusFilter)(e.target.value as "all" | "issued" | "revoked")}
-                  className="bg-white border border-slate-300 text-slate-700 px-3 py-2 text-xs rounded-lg focus:outline-none focus:border-sky-500 cursor-pointer"
-                >
-                  <option value="all">All Statuses</option>
-                  <option value="issued">Active / Issued</option>
-                  <option value="revoked">Revoked</option>
-                </select>
-                <div className="flex items-center gap-1 bg-white border border-slate-300 rounded-lg px-2 py-1">
-                  <span className="text-[10px] font-semibold uppercase text-slate-400">From</span>
-                  <input
-                    type="date"
-                    value={dateFrom}
-                    max={dateTo || undefined}
-                    onChange={(e) => applyFilter(setDateFrom)(e.target.value)}
-                    className="text-xs text-slate-700 bg-transparent focus:outline-none cursor-pointer"
-                  />
-                  <span className="text-[10px] font-semibold uppercase text-slate-400 ml-1">To</span>
-                  <input
-                    type="date"
-                    value={dateTo}
-                    min={dateFrom || undefined}
-                    onChange={(e) => applyFilter(setDateTo)(e.target.value)}
-                    className="text-xs text-slate-700 bg-transparent focus:outline-none cursor-pointer"
-                  />
+                  onChange={(v) => applyFilter(setStatusFilter)(v as "all" | "issued" | "revoked")}
+                  aria-label="Status"
+                  className="w-auto"
+                  options={[
+                    { value: "all", label: "All Statuses" },
+                    { value: "issued", label: "Active / Issued" },
+                    { value: "revoked", label: "Revoked" },
+                  ]}
+                />
+                <div className="flex items-center gap-1.5">
+                  <DatePicker value={dateFrom} onChange={(v) => applyFilter(setDateFrom)(v)} max={dateTo || undefined} size="sm" className="w-[138px]" placeholder="From date" aria-label="Issued from" />
+                  <span className="text-slate-300">–</span>
+                  <DatePicker value={dateTo} onChange={(v) => applyFilter(setDateTo)(v)} min={dateFrom || undefined} size="sm" className="w-[138px]" placeholder="To date" aria-label="Issued to" />
                 </div>
-                <select
+                <SearchableSelect
+                  size="sm"
                   value={sortMode}
-                  onChange={(e) => setSortMode(e.target.value as SortMode)}
+                  onChange={(v) => setSortMode(v as SortMode)}
                   title="Sort"
-                  className="bg-white border border-slate-300 text-slate-700 px-3 py-2 text-xs rounded-lg focus:outline-none focus:border-sky-500 cursor-pointer"
-                >
-                  <option value="newest">Sort: Newest first</option>
-                  <option value="oldest">Sort: Oldest first</option>
-                  <option value="name">Sort: Student name A-Z</option>
-                  <option value="college">Sort: College A-Z</option>
-                  <option value="number">Sort: Certificate no.</option>
-                </select>
+                  aria-label="Sort"
+                  className="w-auto"
+                  options={[
+                    { value: "newest", label: "Sort: Newest first" },
+                    { value: "oldest", label: "Sort: Oldest first" },
+                    { value: "name", label: "Sort: Student name A-Z" },
+                    { value: "college", label: "Sort: College A-Z" },
+                    { value: "number", label: "Sort: Certificate no." },
+                  ]}
+                />
                 {filtersActive && (
                   <button
                     onClick={resetFilters}
@@ -1282,16 +1358,19 @@ export default function CertificatesPage() {
               <div className="flex flex-wrap items-center gap-2">
                 <label className="flex items-center gap-1.5 text-xs text-slate-600">
                   <span className="font-medium">ZIP folders:</span>
-                  <select
+                  <SearchableSelect
+                    size="sm"
                     value={exportGroupBy}
-                    onChange={(e) => setExportGroupBy(e.target.value as ExportGroupBy)}
-                    className="bg-white border border-slate-300 text-slate-700 px-2 py-1.5 text-xs rounded-md focus:outline-none focus:border-sky-500 cursor-pointer"
-                  >
-                    <option value="none">No folders</option>
-                    <option value="batch">By Excel upload</option>
-                    <option value="college">By school / college</option>
-                    <option value="date">By issue date</option>
-                  </select>
+                    onChange={(v) => setExportGroupBy(v as ExportGroupBy)}
+                    aria-label="ZIP folders"
+                    className="w-auto"
+                    options={[
+                      { value: "none", label: "No folders" },
+                      { value: "batch", label: "By Excel upload" },
+                      { value: "college", label: "By school / college" },
+                      { value: "date", label: "By issue date" },
+                    ]}
+                  />
                 </label>
                 <button
                   onClick={() => handleExport("zip", selectedCertificates.length > 0 ? "selected" : "filtered")}
@@ -1414,7 +1493,14 @@ export default function CertificatesPage() {
                             className="rounded border-slate-300 bg-white text-sky-600 focus:ring-0 cursor-pointer"
                           />
                         </td>
-                        <td className="p-3 font-mono text-sky-600 font-semibold whitespace-nowrap">{cert.certificateNumber}</td>
+                        <td className="p-3 font-mono text-sky-600 font-semibold whitespace-nowrap">
+                          {cert.certificateNumber}
+                          {cert.documentType === "offer_letter" && (
+                            <span className="ml-1.5 rounded-full bg-amber-50 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-amber-700 ring-1 ring-amber-200">
+                              Offer
+                            </span>
+                          )}
+                        </td>
                         <td className="p-3">
                           <div className="font-semibold text-slate-900">{cert.studentName}</div>
                           {regNo && <div className="text-[10px] text-slate-400 font-mono">{regNo}</div>}
@@ -1466,55 +1552,52 @@ export default function CertificatesPage() {
                               })
                             : "—"}
                         </td>
-                        <td className="p-3 text-right space-x-1.5 whitespace-nowrap">
-                          {/* Inspect / Dossier */}
-                          <button
-                            onClick={() => setInspectCert(cert)}
-                            title="Inspect Certificate Dossier"
-                            className="bg-white hover:bg-slate-50 text-slate-700 hover:text-slate-900 px-2.5 py-1 rounded-lg text-[11px] font-medium inline-flex items-center gap-1 border border-slate-200 shadow-xs transition-colors"
-                          >
-                            <Eye size={12} className="text-sky-600" /> Inspect
-                          </button>
+                        <td className="p-3 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            {/* Inspect · Edit · Preview — one segmented group */}
+                            <div className="inline-flex items-center rounded-[10px] border border-slate-200 bg-white p-0.5 shadow-xs">
+                              <button
+                                onClick={() => setInspectCert(cert)}
+                                title="Inspect details, QR and verification link"
+                                className={rowSeg}
+                              >
+                                <Eye size={14} className="text-slate-400 transition-colors group-hover:text-sky-600" /> Inspect
+                              </button>
+                              <span aria-hidden className="h-4 w-px bg-slate-200" />
+                              <button onClick={() => setEditCert(cert)} title="Edit details and regenerate" className={rowSeg}>
+                                <Edit3 size={14} className="text-slate-400 transition-colors group-hover:text-sky-600" /> Edit
+                              </button>
+                              <span aria-hidden className="h-4 w-px bg-slate-200" />
+                              <button
+                                onClick={() => setPreviewDoc({ id: cert._id, title: cert.studentName, subtitle: cert.certificateNumber })}
+                                title="Preview the PDF"
+                                className={rowSeg}
+                              >
+                                <FileText size={14} className="text-sky-600" /> PDF
+                              </button>
+                            </div>
 
-                          {/* Edit Certificate Details */}
-                          <button
-                            onClick={() => setEditCert(cert)}
-                            title="Edit Certificate Details"
-                            className="bg-white hover:bg-sky-50 text-slate-700 hover:text-sky-700 px-2.5 py-1 rounded-lg text-[11px] font-medium inline-flex items-center gap-1 border border-slate-200 hover:border-sky-300 shadow-xs transition-colors"
-                          >
-                            <Edit3 size={12} className="text-sky-600" /> Edit
-                          </button>
+                            {/* Revoke */}
+                            {!isRevoked && (
+                              <button
+                                onClick={() => handleRevoke(cert._id)}
+                                title="Revoke — verification will show REVOKED"
+                                className="inline-flex h-8 items-center gap-1.5 rounded-[10px] border border-amber-200 bg-amber-50 px-2.5 text-[12px] font-medium text-amber-700 transition-colors hover:border-amber-300 hover:bg-amber-100"
+                              >
+                                <XCircle size={14} /> Revoke
+                              </button>
+                            )}
 
-                          {/* Email Certificate - hidden */}
-
-                          {/* Open PDF */}
-                          <a
-                            href={`/api/certificates/${cert._id}/pdf`}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="bg-sky-600 hover:bg-sky-500 text-white px-2.5 py-1 rounded-lg text-[11px] font-medium inline-flex items-center gap-1 shadow-xs transition-colors"
-                          >
-                            PDF <ExternalLink size={12} />
-                          </a>
-
-                          {/* Revoke */}
-                          {!isRevoked && (
+                            {/* Delete permanently */}
                             <button
-                              onClick={() => handleRevoke(cert._id)}
-                              className="bg-red-50 hover:bg-red-100 text-red-600 border border-red-200 px-2 py-1 rounded-lg text-[11px] font-medium transition-colors"
+                              onClick={() => handleDelete(cert._id, cert.certificateNumber)}
+                              title="Delete permanently"
+                              aria-label={`Delete ${cert.certificateNumber}`}
+                              className="inline-flex h-8 w-8 items-center justify-center rounded-[10px] border border-slate-200 bg-white text-slate-400 shadow-xs transition-colors hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600"
                             >
-                              Revoke
+                              <Trash2 size={14} />
                             </button>
-                          )}
-
-                          {/* Delete permanently */}
-                          <button
-                            onClick={() => handleDelete(cert._id, cert.certificateNumber)}
-                            title="Permanently delete certificate and all assets"
-                            className="bg-slate-50 hover:bg-red-50 text-slate-400 hover:text-red-600 border border-slate-200 hover:border-red-200 px-2 py-1 rounded-lg text-[11px] font-medium transition-colors"
-                          >
-                            <Trash2 size={12} />
-                          </button>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -1534,21 +1617,15 @@ export default function CertificatesPage() {
             <form onSubmit={handleIndividualGenerate} className="space-y-4">
               <div>
                 <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-2">Program Setup</label>
-                <select
+                <SearchableSelect
                   value={selectedSetupId}
-                  onChange={(e) => setSelectedSetupId(e.target.value)}
+                  onChange={setSelectedSetupId}
                   required
-                  className="w-full bg-white border border-slate-300 text-slate-900 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100 cursor-pointer"
-                >
-                  <option value="" disabled className="text-slate-400">
-                    -- Select Program Setup --
-                  </option>
-                  {setups.map((s) => (
-                    <option key={s._id} value={s._id} className="text-slate-900 py-1">
-                      {s.name}
-                    </option>
-                  ))}
-                </select>
+                  aria-label="Program setup"
+                  placeholder="-- Select Program Setup --"
+                  searchPlaceholder="Search setups…"
+                  options={setups.map((s) => ({ value: s._id, label: s.name }))}
+                />
               </div>
 
               {getSetupVariables(activeSetup).map((v) => (
@@ -1556,19 +1633,33 @@ export default function CertificatesPage() {
                   <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-2">
                     {v.label} {v.required && <span className="text-red-500">*</span>}
                   </label>
-                  <input
-                    type={v.type === "date" ? "date" : "text"}
-                    value={dynamicFormData[v.key] || ""}
-                    onChange={(e) =>
-                      setDynamicFormData({
-                        ...dynamicFormData,
-                        [v.key]: e.target.value,
-                      })
-                    }
-                    placeholder={`Enter ${v.label}`}
-                    required={v.required}
-                    className="w-full bg-white border border-slate-300 text-slate-900 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
-                  />
+                  {v.type === "date" ? (
+                    <DatePicker
+                      value={dynamicFormData[v.key] || ""}
+                      onChange={(val) =>
+                        setDynamicFormData({
+                          ...dynamicFormData,
+                          [v.key]: val,
+                        })
+                      }
+                      placeholder={`Pick ${v.label}`}
+                      aria-label={v.label}
+                    />
+                  ) : (
+                    <input
+                      type="text"
+                      value={dynamicFormData[v.key] || ""}
+                      onChange={(e) =>
+                        setDynamicFormData({
+                          ...dynamicFormData,
+                          [v.key]: e.target.value,
+                        })
+                      }
+                      placeholder={`Enter ${v.label}`}
+                      required={v.required}
+                      className="w-full bg-white border border-slate-300 text-slate-900 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+                    />
+                  )}
                 </div>
               ))}
 
@@ -1692,7 +1783,7 @@ export default function CertificatesPage() {
 
                 <div className="aspect-[595.28/841.89] max-w-[370px] mx-auto w-full bg-slate-100 rounded-lg overflow-hidden border border-slate-300 p-1 shadow-md">
                   {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img src={generatedResult.pngUrl} alt="Generated preview" className="w-full h-full object-contain bg-white rounded" />
+                  <img src={generatedResult.pngUrl} alt="Generated preview" className="light-island w-full h-full object-contain bg-white rounded" />
                 </div>
 
                 <div className="flex justify-center gap-3 pt-2">
@@ -1814,23 +1905,20 @@ export default function CertificatesPage() {
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             <div>
               <label className="block text-xs font-semibold text-slate-700 uppercase tracking-wider mb-2">1. Select Certificate Setup</label>
-              <select
+              <SearchableSelect
                 value={selectedSetupId}
-                onChange={(e) => {
-                  setSelectedSetupId(e.target.value);
+                onChange={(v) => {
+                  setSelectedSetupId(v);
                   setBatchId(null);
                   setFailedRows([]);
-                  if (excelRows.length > 0) runPreflightCheck(e.target.value, excelRows);
+                  if (excelRows.length > 0) runPreflightCheck(v, excelRows);
                 }}
                 required
-                className="w-full bg-white border border-slate-300 text-slate-900 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
-              >
-                {setups.map((s) => (
-                  <option key={s._id} value={s._id}>
-                    {s.name}
-                  </option>
-                ))}
-              </select>
+                aria-label="Certificate setup"
+                placeholder="Select a setup"
+                searchPlaceholder="Search setups…"
+                options={setups.map((s) => ({ value: s._id, label: s.name }))}
+              />
             </div>
 
             <div>
@@ -1988,8 +2076,8 @@ export default function CertificatesPage() {
 
       {/* Modal 1: Certificate Dossier & Inspection (Inspired by Daylink) */}
       {inspectCert && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-2xl max-w-4xl w-full max-h-[92vh] overflow-hidden flex flex-col shadow-2xl animate-in fade-in zoom-in-95 duration-200">
+        <Portal><div className="fixed inset-0 bg-slate-950/45 backdrop-blur-md animate-backdrop-in dark:bg-black/60 z-50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-[20px] max-w-4xl w-full max-h-[92vh] overflow-hidden flex flex-col shadow-2xl ring-1 ring-black/5 dark:ring-[#fff]/10 animate-window-in">
             {/* Modal Header */}
             <div className="flex items-center justify-between p-5 border-b border-slate-200 bg-slate-50/80">
               <div className="flex items-center gap-3">
@@ -2018,7 +2106,7 @@ export default function CertificatesPage() {
                   <img
                     src={inspectCert.pngUrl}
                     alt={inspectCert.studentName}
-                    className="w-full h-full object-contain rounded bg-white shadow-sm"
+                    className="light-island w-full h-full object-contain rounded bg-white shadow-sm"
                   />
                   <div className="absolute bottom-4 right-4 scale-75 opacity-90 pointer-events-none">
                     <OfficialStamp size={90} color="#002b66" />
@@ -2122,14 +2210,12 @@ export default function CertificatesPage() {
                 <div className="space-y-2 pt-2">
 
                   <div className="grid grid-cols-2 gap-2">
-                    <a
-                      href={`/api/certificates/${inspectCert._id}/pdf`}
-                      target="_blank"
-                      rel="noreferrer"
+                    <button
+                      onClick={() => setPreviewDoc({ id: inspectCert._id, title: inspectCert.studentName, subtitle: inspectCert.certificateNumber })}
                       className="bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 font-semibold py-2 rounded-lg text-xs text-center transition-all flex items-center justify-center gap-1.5 shadow-xs"
                     >
-                      <Download size={13} /> PDF Document
-                    </a>
+                      <Eye size={13} /> Preview PDF
+                    </button>
                     <a
                       href={typeof window !== "undefined" ? getVerificationUrl(inspectCert) : "#"}
                       target="_blank"
@@ -2143,13 +2229,13 @@ export default function CertificatesPage() {
               </div>
             </div>
           </div>
-        </div>
+        </div></Portal>
       )}
 
       {/* Modal 2: Student Email Dispatch Composer - hidden */}
       {emailModalCert && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-2xl max-w-lg w-full p-6 space-y-5 shadow-2xl animate-in fade-in zoom-in-95 duration-200">
+        <Portal><div className="fixed inset-0 bg-slate-950/45 backdrop-blur-md animate-backdrop-in dark:bg-black/60 z-50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-[20px] max-w-lg w-full p-6 space-y-5 shadow-2xl ring-1 ring-black/5 dark:ring-[#fff]/10 animate-window-in">
             <div className="flex items-center justify-between border-b border-slate-200 pb-4">
               <div className="flex items-center gap-3">
                 <div className="w-9 h-9 rounded-lg bg-sky-50 text-sky-600 border border-sky-200 flex items-center justify-center">
@@ -2240,13 +2326,13 @@ export default function CertificatesPage() {
               </button>
             </div>
           </div>
-        </div>
+        </div></Portal>
       )}
 
       {/* ─── MODAL: EDIT CERTIFICATE (FROM ARCHIVE TABLE) ─── */}
       {editCert && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-2xl max-w-xl w-full max-h-[92vh] overflow-hidden flex flex-col shadow-2xl animate-in fade-in zoom-in-95 duration-200">
+        <Portal><div className="fixed inset-0 bg-slate-950/45 backdrop-blur-md animate-backdrop-in dark:bg-black/60 z-50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-[20px] max-w-xl w-full max-h-[92vh] overflow-hidden flex flex-col shadow-2xl ring-1 ring-black/5 dark:ring-[#fff]/10 animate-window-in">
             <div className="flex items-center justify-between p-5 border-b border-slate-200 bg-slate-50/80">
               <div className="flex items-center gap-3">
                 <div className="w-9 h-9 rounded-lg bg-sky-50 text-sky-600 border border-sky-200 flex items-center justify-center">
@@ -2334,17 +2420,11 @@ export default function CertificatesPage() {
                       </span>
                     )}
                   </label>
-                  <input
-                    type="date"
-                    value={toDateInputValue(editFormData.start_date)}
-                    onChange={(e) =>
+                  <DatePicker value={toDateInputValue(editFormData.start_date)} onChange={(v) =>
                       setEditFormData({
                         ...editFormData,
-                        start_date: e.target.value ? formatCertificateDate(e.target.value) : "",
-                      })
-                    }
-                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500 cursor-pointer"
-                  />
+                        start_date: v ? formatCertificateDate(v) : "",
+                      })} />
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -2355,31 +2435,26 @@ export default function CertificatesPage() {
                       </span>
                     )}
                   </label>
-                  <input
-                    type="date"
-                    value={toDateInputValue(editFormData.end_date)}
-                    onChange={(e) =>
+                  <DatePicker value={toDateInputValue(editFormData.end_date)} onChange={(v) =>
                       setEditFormData({
                         ...editFormData,
-                        end_date: e.target.value ? formatCertificateDate(e.target.value) : "",
-                      })
-                    }
-                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500 cursor-pointer"
-                  />
+                        end_date: v ? formatCertificateDate(v) : "",
+                      })} />
                 </div>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">Certificate Status</label>
-                  <select
+                  <SearchableSelect
                     value={editFormData.status || "issued"}
-                    onChange={(e) => setEditFormData({ ...editFormData, status: e.target.value })}
-                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500 cursor-pointer"
-                  >
-                    <option value="issued">ISSUED (Active & Valid)</option>
-                    <option value="revoked">REVOKED (Invalidated)</option>
-                  </select>
+                    onChange={(v) => setEditFormData({ ...editFormData, status: v })}
+                    aria-label="Certificate status"
+                    options={[
+                      { value: "issued", label: "ISSUED (Active & Valid)" },
+                      { value: "revoked", label: "REVOKED (Invalidated)" },
+                    ]}
+                  />
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -2390,17 +2465,11 @@ export default function CertificatesPage() {
                       </span>
                     )}
                   </label>
-                  <input
-                    type="date"
-                    value={toDateInputValue(editFormData.issue_date)}
-                    onChange={(e) =>
+                  <DatePicker value={toDateInputValue(editFormData.issue_date)} onChange={(v) =>
                       setEditFormData({
                         ...editFormData,
-                        issue_date: e.target.value ? formatCertificateDate(e.target.value) : "",
-                      })
-                    }
-                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500 focus:ring-1 focus:ring-sky-500 cursor-pointer"
-                  />
+                        issue_date: v ? formatCertificateDate(v) : "",
+                      })} />
                 </div>
               </div>
 
@@ -2423,13 +2492,13 @@ export default function CertificatesPage() {
               </div>
             </form>
           </div>
-        </div>
+        </div></Portal>
       )}
 
       {/* ─── MODAL: EDIT PREFLIGHT ROW (BEFORE GENERATION) ─── */}
       {editPreflightIndex !== null && (
-        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-sm z-50 flex items-center justify-center p-4">
-          <div className="bg-white border border-slate-200 rounded-2xl max-w-lg w-full max-h-[90vh] overflow-hidden flex flex-col shadow-2xl animate-in fade-in zoom-in-95 duration-200">
+        <Portal><div className="fixed inset-0 bg-slate-950/45 backdrop-blur-md animate-backdrop-in dark:bg-black/60 z-50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-[20px] max-w-lg w-full max-h-[90vh] overflow-hidden flex flex-col shadow-2xl ring-1 ring-black/5 dark:ring-[#fff]/10 animate-window-in">
             <div className="flex items-center justify-between p-5 border-b border-slate-200 bg-slate-50">
               <div className="flex items-center gap-2.5">
                 <FileSpreadsheet className="text-sky-600" size={20} />
@@ -2507,17 +2576,11 @@ export default function CertificatesPage() {
                       </span>
                     )}
                   </label>
-                  <input
-                    type="date"
-                    value={toDateInputValue(editPreflightRowData.start_date)}
-                    onChange={(e) =>
+                  <DatePicker value={toDateInputValue(editPreflightRowData.start_date)} onChange={(v) =>
                       setEditPreflightRowData({
                         ...editPreflightRowData,
-                        start_date: e.target.value ? formatCertificateDate(e.target.value) : "",
-                      })
-                    }
-                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500 cursor-pointer"
-                  />
+                        start_date: v ? formatCertificateDate(v) : "",
+                      })} />
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -2528,17 +2591,11 @@ export default function CertificatesPage() {
                       </span>
                     )}
                   </label>
-                  <input
-                    type="date"
-                    value={toDateInputValue(editPreflightRowData.end_date)}
-                    onChange={(e) =>
+                  <DatePicker value={toDateInputValue(editPreflightRowData.end_date)} onChange={(v) =>
                       setEditPreflightRowData({
                         ...editPreflightRowData,
-                        end_date: e.target.value ? formatCertificateDate(e.target.value) : "",
-                      })
-                    }
-                    className="w-full bg-white border border-slate-300 rounded-lg px-3 py-2 text-sm focus:outline-none focus:border-sky-500 cursor-pointer"
-                  />
+                        end_date: v ? formatCertificateDate(v) : "",
+                      })} />
                 </div>
               </div>
               <div className="pt-3 border-t border-slate-200 flex justify-end gap-2">
@@ -2558,8 +2615,19 @@ export default function CertificatesPage() {
               </div>
             </form>
           </div>
-        </div>
+        </div></Portal>
       )}
+
+      <DocumentPreview doc={previewDoc} onClose={closePreview} />
+      <ConfirmDialog
+        open={!!confirmState}
+        title={confirmState?.title || ""}
+        message={<span className="whitespace-pre-line">{confirmState?.message}</span>}
+        confirmLabel={confirmState?.confirmLabel}
+        tone={confirmState?.tone}
+        onConfirm={() => settleConfirm(true)}
+        onClose={() => settleConfirm(false)}
+      />
     </div>
   );
 }

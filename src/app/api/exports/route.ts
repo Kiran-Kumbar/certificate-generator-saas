@@ -1,9 +1,8 @@
 import { NextResponse } from "next/server";
-import { dbConnect } from "@/lib/mongodb";
-import { Certificate, User } from "@/models";
-import { verifyAuthToken } from "@/lib/auth";
+import { Certificate } from "@/models";
+import { apiError, isValidObjectId, requireSession } from "@/lib/tenant";
 import { PDFDocument } from "pdf-lib";
-import * as archiver from "archiver";
+import { ZipArchive } from "archiver";
 import { Readable } from "stream";
 import { buildExportPaths, ExportGroupBy } from "@/lib/export-naming";
 
@@ -25,27 +24,18 @@ async function getPdfBuffer(url?: string): Promise<Buffer | null> {
 
 export async function POST(req: Request) {
   try {
-    await dbConnect();
-    const auth = verifyAuthToken(req);
+    const session = await requireSession(req, { roles: ["super_admin", "admin", "staff"] });
+    const body = await req.json().catch(() => ({}));
+    const { mode, groupBy } = body; // mode: "zip" | "combined_pdf"
+    const certificateIds: string[] = Array.isArray(body.certificateIds)
+      ? body.certificateIds.filter(isValidObjectId).slice(0, 2000)
+      : [];
 
-    let user = auth ? await User.findById(auth.userId) : null;
-    if (!user && auth?.email) {
-      user = await User.findOne({ email: auth.email });
-    }
-    if (!user) {
-      user = await User.findOne();
-    }
-
-    const { certificateIds, mode, groupBy } = await req.json(); // mode: "zip" | "combined_pdf"
-
-    if (!certificateIds || !Array.isArray(certificateIds) || certificateIds.length === 0) {
+    if (certificateIds.length === 0) {
       return NextResponse.json({ error: "No certificates selected" }, { status: 400 });
     }
 
-    const query: Record<string, unknown> = { _id: { $in: certificateIds } };
-    if (user?.institutionId) {
-      query.institutionId = user.institutionId;
-    }
+    const query = { _id: { $in: certificateIds }, institutionId: session.institutionId };
 
     const found = await Certificate.find(query).populate("batchId", "name");
     // Keep the order the user sees/selected in the library
@@ -89,10 +79,8 @@ export async function POST(req: Request) {
     }
 
     if (mode === "zip") {
-      const archive = (archiver as unknown as (format: string, options: Record<string, unknown>) => archiver.Archiver)(
-        "zip",
-        { zlib: { level: 9 } }
-      );
+      // archiver v8 is ESM with class exports; the old archiver("zip") factory no longer exists.
+      const archive = new ZipArchive({ zlib: { level: 9 } });
       const stream = new Readable({ read() {} });
 
       archive.on("data", (chunk: Buffer) => stream.push(chunk));
@@ -139,7 +127,6 @@ export async function POST(req: Request) {
 
     return NextResponse.json({ error: "Invalid mode. Use 'zip' or 'combined_pdf'" }, { status: 400 });
   } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : "Export error";
-    return NextResponse.json({ error: errorMsg }, { status: 500 });
+    return apiError(err, "Export error");
   }
 }

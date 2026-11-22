@@ -1,8 +1,10 @@
+import { runOnce } from "@/lib/once";
 import { NextResponse } from "next/server";
-import { dbConnect } from "@/lib/mongodb";
-import { Template, User } from "@/models";
+import mongoose from "mongoose";
+import { CertificateSetup, Template, type DocumentKind } from "@/models";
 import { uploadToCloudinary } from "@/services/storage";
-import { verifyAuthToken } from "@/lib/auth";
+import { ApiError, apiError, isValidObjectId, requireSession } from "@/lib/tenant";
+import { ensureStarterKit, isSoftmuskTenant } from "@/services/starter-kit";
 import { PDFDocument } from "pdf-lib";
 import fs from "fs";
 import path from "path";
@@ -411,198 +413,253 @@ export const OFFICIAL_TEMPLATES_CONFIG = [
   },
 ];
 
+const MAX_TEMPLATE_UPLOAD = 15 * 1024 * 1024;
+
+function parseKind(value: unknown): DocumentKind {
+  return value === "offer_letter" ? "offer_letter" : "certificate";
+}
+
+function parseDimension(value: unknown): number | undefined {
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 50 && n <= 20000 ? n : undefined;
+}
+
+function parseElements(raw: unknown): CertificateElement[] {
+  if (!raw) return [];
+  const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+  if (!Array.isArray(parsed)) throw new ApiError(400, "Template elements must be a list");
+  for (const el of parsed as Array<Record<string, unknown>>) {
+    // The renderer reads el.position.{x,y,width,height}; a malformed element would
+    // otherwise save fine and then make every issue from this design fail with a 500.
+    const pos = el?.position as Record<string, unknown> | undefined;
+    if (!pos || !["x", "y", "width", "height"].every((k) => Number.isFinite(Number(pos[k])))) {
+      throw new ApiError(400, "Every template element needs a position (x, y, width, height)");
+    }
+    // Image elements are fetched server-side when rendering: only allow our own sources.
+    if (el.cloudinaryUrl !== undefined && el.cloudinaryUrl !== null && el.cloudinaryUrl !== "") {
+      if (typeof el.cloudinaryUrl !== "string" || !isAllowedBackground(el.cloudinaryUrl)) {
+        throw new ApiError(400, "Template images must be uploaded to this workspace");
+      }
+    }
+  }
+  return parsed as CertificateElement[];
+}
+
+/** Background URLs must be our own uploads, bundled files or inline images. */
+function isAllowedBackground(url: string) {
+  return (
+    (url.startsWith("/") && !url.startsWith("//") && !url.includes("..") && !url.includes("\\")) ||
+    url.startsWith("data:image/") ||
+    url.startsWith("https://res.cloudinary.com/")
+  );
+}
+
+/**
+ * The editor sends rendered previews as data URLs. Store them as real files so
+ * template documents stay small and load fast everywhere.
+ */
+async function persistBackground(url: string, institutionId: mongoose.Types.ObjectId): Promise<string> {
+  const match = /^data:(image\/(?:png|jpe?g|webp));base64,(.+)$/i.exec(url);
+  if (!match) return url;
+  const buffer = Buffer.from(match[2], "base64");
+  if (buffer.length > MAX_TEMPLATE_UPLOAD) throw new ApiError(413, "Background image must be under 15 MB");
+  const uploaded = await uploadToCloudinary(buffer, {
+    folder: `institutions/${institutionId}/templates`,
+    resourceType: "image",
+  });
+  return uploaded.url;
+}
+
 export async function POST(req: Request) {
   try {
-    await dbConnect();
-    const auth = verifyAuthToken(req);
-    if (!auth) {
-      return NextResponse.json({ error: "Session expired. Please log in again." }, { status: 401 });
-    }
-
-    let user = await User.findById(auth.userId);
-    if (!user && auth.email) {
-      user = await User.findOne({ email: auth.email });
-    }
-    if (!user) {
-      user = await User.findOne();
-    }
-    if (!user || !user.institutionId) {
-      return NextResponse.json({ error: "Institution user account not found" }, { status: 401 });
-    }
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const institutionId = (user.institutionId as any)?._id || user.institutionId;
+    const session = await requireSession(req, { roles: ["super_admin", "admin", "staff"] });
+    const institutionId = session.institutionId;
 
     const formData = await req.formData();
     const file = formData.get("file") as File | null;
-    const name = formData.get("name") as string;
-    const elementsJson = formData.get("elements") as string;
-    const previewUrl = formData.get("previewUrl") as string | null;
-    const widthParam = formData.get("width") ? Number(formData.get("width")) : undefined;
-    const heightParam = formData.get("height") ? Number(formData.get("height")) : undefined;
+    const name = String(formData.get("name") || "").trim();
+    const previewUrl = (formData.get("previewUrl") as string | null) || "";
+    const widthParam = parseDimension(formData.get("width"));
+    const heightParam = parseDimension(formData.get("height"));
+    const kind = parseKind(formData.get("kind"));
 
-    if (!name) {
-      return NextResponse.json({ error: "Template Title is required" }, { status: 400 });
+    if (!name) throw new ApiError(400, "Template title is required");
+    if (previewUrl && !isAllowedBackground(previewUrl)) {
+      throw new ApiError(400, "Background image must be uploaded to this workspace");
     }
 
-    let backgroundUrl = previewUrl || "";
+    let backgroundUrl = previewUrl;
     let backgroundPublicId = `tmpl_${Date.now()}`;
-    let templateWidth = widthParam || 595.28;
-    let templateHeight = heightParam || 841.89;
+    let templateWidth = widthParam || (kind === "offer_letter" ? 595.28 : 841.89);
+    let templateHeight = heightParam || (kind === "offer_letter" ? 841.89 : 595.28);
 
-    if (file) {
-      const arrayBuffer = await file.arrayBuffer();
-      const buffer = Buffer.from(arrayBuffer);
+    if (file && file.size > 0) {
+      if (file.size > MAX_TEMPLATE_UPLOAD) throw new ApiError(413, "Background file must be under 15 MB");
+      const buffer = Buffer.from(await file.arrayBuffer());
       const isPdf = file.type === "application/pdf" || file.name.toLowerCase().endsWith(".pdf");
+      const isImage = /^image\/(png|jpe?g|webp)$/.test(file.type) || /\.(png|jpe?g|webp)$/i.test(file.name);
+      if (!isPdf && !isImage) throw new ApiError(400, "Upload a PNG, JPG, WEBP or PDF background");
 
       if (isPdf) {
         try {
           const pdfDoc = await PDFDocument.load(buffer);
-          const page = pdfDoc.getPage(0);
-          const size = page.getSize();
-          templateWidth = size.width;
-          templateHeight = size.height;
+          const size = pdfDoc.getPage(0).getSize();
+          templateWidth = widthParam || size.width;
+          templateHeight = heightParam || size.height;
         } catch (e) {
           console.warn("Could not parse PDF dimensions:", e);
         }
       }
 
-      const folder = `institutions/${institutionId}/templates`;
       const uploadResult = await uploadToCloudinary(buffer, {
-        folder,
+        folder: `institutions/${institutionId}/templates`,
         resourceType: isPdf ? "raw" : "image",
       });
-
       backgroundPublicId = uploadResult.storageKey;
-      backgroundUrl = previewUrl || uploadResult.url;
+      // For PDFs the editor sends a rasterised preview; prefer it so the canvas can draw it.
+      backgroundUrl = isPdf ? previewUrl || uploadResult.url : uploadResult.url;
     }
 
-    if (!backgroundUrl) {
-      return NextResponse.json({ error: "Background template file or preview image is required" }, { status: 400 });
-    }
-
-    const elements = elementsJson ? JSON.parse(elementsJson) : [];
+    if (!backgroundUrl) throw new ApiError(400, "Background template file or preview image is required");
+    backgroundUrl = await persistBackground(backgroundUrl, institutionId);
 
     const template = await Template.create({
       institutionId,
       name,
+      kind,
       backgroundUrl,
       backgroundPublicId,
       width: templateWidth,
       height: templateHeight,
-      elements,
-      createdBy: user._id,
+      elements: parseElements(formData.get("elements")),
+      createdBy: session.userId,
     });
 
     return NextResponse.json({ success: true, template });
   } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : "Template creation error";
-    return NextResponse.json({ error: errorMsg }, { status: 500 });
+    return apiError(err, "Template creation error");
   }
 }
 
 export async function PUT(req: Request) {
   try {
-    await dbConnect();
-    const auth = verifyAuthToken(req);
-    if (!auth) {
-      return NextResponse.json({ error: "Session expired. Please log in again." }, { status: 401 });
-    }
-
-    let user = await User.findById(auth.userId);
-    if (!user && auth.email) {
-      user = await User.findOne({ email: auth.email });
-    }
-    if (!user) {
-      user = await User.findOne();
-    }
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const institutionId = (user?.institutionId as any)?._id || user?.institutionId || auth.institutionId;
-
-    const { id, name, elements, width, height, backgroundUrl } = await req.json();
-
-    if (!id) {
-      return NextResponse.json({ error: "Template ID is required" }, { status: 400 });
-    }
+    const session = await requireSession(req, { roles: ["super_admin", "admin", "staff"] });
+    const body = await req.json();
+    const { id } = body;
+    if (!isValidObjectId(id)) throw new ApiError(400, "Template ID is required");
 
     const updateData: Record<string, unknown> = {};
-    if (name) updateData.name = name;
-    if (elements) updateData.elements = elements;
+    if (typeof body.name === "string" && body.name.trim()) updateData.name = body.name.trim();
+    if (body.elements !== undefined) updateData.elements = parseElements(body.elements);
+    const width = parseDimension(body.width);
+    const height = parseDimension(body.height);
     if (width) updateData.width = width;
     if (height) updateData.height = height;
-    if (backgroundUrl) updateData.backgroundUrl = backgroundUrl;
+    if (body.kind !== undefined) updateData.kind = parseKind(body.kind);
+    if (typeof body.backgroundUrl === "string" && body.backgroundUrl) {
+      if (!isAllowedBackground(body.backgroundUrl)) {
+        throw new ApiError(400, "Background image must be uploaded to this workspace");
+      }
+      updateData.backgroundUrl = await persistBackground(body.backgroundUrl, session.institutionId);
+    }
 
     const template = await Template.findOneAndUpdate(
-      { _id: id, institutionId },
-      updateData,
+      { _id: id, institutionId: session.institutionId },
+      { $set: updateData },
       { new: true }
     );
-
-    if (!template) {
-      return NextResponse.json({ error: "Template not found" }, { status: 404 });
-    }
+    if (!template) throw new ApiError(404, "Template not found");
 
     return NextResponse.json({ success: true, template });
   } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : "Template update error";
-    return NextResponse.json({ error: errorMsg }, { status: 500 });
+    return apiError(err, "Template update error");
   }
 }
 
 export async function GET(req: Request) {
   try {
-    await dbConnect();
-    const auth = verifyAuthToken(req);
-    if (!auth) {
-      return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-    }
-
-    let user = await User.findById(auth.userId);
-    if (!user && auth.email) {
-      user = await User.findOne({ email: auth.email });
-    }
-    if (!user) {
-      user = await User.findOne();
-    }
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const institutionId = (user?.institutionId as any)?._id || user?.institutionId || auth.institutionId;
-
-    ensureSoftmuskTemplateAssets();
-
+    const session = await requireSession(req);
+    const institutionId = session.institutionId;
     const { searchParams } = new URL(req.url);
     const reset = searchParams.get("reset") === "true";
 
-    // Clean up any stale template that had temporary junk test content
-    await Template.deleteMany({
+    if (isSoftmuskTenant(session.institution)) {
+      // The seed is several DB round trips; it only needs to run now and then, not on every list.
+      if (reset) await seedSoftmuskOfficialTemplates(institutionId, session.userId, true);
+      else await runOnce(`softmusk-templates:${institutionId}`, () => seedSoftmuskOfficialTemplates(institutionId, session.userId, false));
+    }
+    await ensureStarterKit(session.institution, session.userId);
+
+    const kindParam = searchParams.get("kind");
+    const filter: Record<string, unknown> = { institutionId };
+    if (kindParam === "offer_letter") filter.kind = "offer_letter";
+    else if (kindParam === "certificate") filter.kind = { $ne: "offer_letter" };
+
+    const templates = await Template.find(filter).sort({ createdAt: -1 });
+    return NextResponse.json({ success: true, templates });
+  } catch (err: unknown) {
+    return apiError(err, "Fetch templates error");
+  }
+}
+
+async function seedSoftmuskOfficialTemplates(
+  institutionId: mongoose.Types.ObjectId,
+  userId: mongoose.Types.ObjectId,
+  reset: boolean
+) {
+  ensureSoftmuskTemplateAssets();
+
+  // Clean up any stale template that had temporary junk test content
+  await Template.deleteMany({
+    institutionId,
+    "elements.content": { $regex: /bhbbiiiiuuiioioij/ },
+  });
+
+  for (const official of OFFICIAL_TEMPLATES_CONFIG) {
+    const existing = await Template.findOne({
       institutionId,
-      "elements.content": { $regex: /bhbbiiiiuuiioioij/ }
+      $or: [
+        { name: official.name },
+        ...(official.name.includes("Internship Certificate")
+          ? [{ name: "Softmusk Internship Certificate (Portrait A4)" }]
+          : []),
+      ],
     });
 
-    let templates = await Template.find({ institutionId }).sort({ createdAt: -1 });
-
-    // Ensure all 3 official templates exist and are upgraded with clean backgrounds
-    for (const official of OFFICIAL_TEMPLATES_CONFIG) {
-      const existing = await Template.findOne({
+    if (!existing) {
+      await Template.create({
         institutionId,
-        $or: [
-          { name: official.name },
-          ...(official.name.includes("Internship Certificate")
-            ? [{ name: "Softmusk Internship Certificate (Portrait A4)" }]
-            : []),
-        ],
+        name: official.name,
+        kind: "certificate",
+        backgroundUrl: official.backgroundUrl,
+        backgroundPublicId: official.backgroundPublicId,
+        width: official.width,
+        height: official.height,
+        elements: official.getElements(),
+        createdBy: userId,
       });
-
-      if (!existing) {
-        await Template.create({
-          institutionId,
-          name: official.name,
-          backgroundUrl: official.backgroundUrl,
-          backgroundPublicId: official.backgroundPublicId,
-          width: official.width,
-          height: official.height,
-          elements: official.getElements(),
-          createdBy: user?._id || auth.userId,
-        });
-      } else if (reset) {
+    } else if (reset) {
+      await Template.updateOne(
+        { _id: existing._id },
+        {
+          $set: {
+            name: official.name,
+            backgroundUrl: official.backgroundUrl,
+            backgroundPublicId: official.backgroundPublicId,
+            width: official.width,
+            height: official.height,
+            elements: official.getElements(),
+          },
+        }
+      );
+    } else {
+      const els = (existing.elements || []) as Array<Record<string, unknown>>;
+      const hasOldLabel = els.some((e) => e.id === "el_certify_label");
+      const hasOldBg =
+        existing.backgroundUrl?.includes("softmusk-template.png") ||
+        existing.backgroundUrl?.includes("media_1788889318565");
+      // Only migrate genuinely legacy layouts. User edits must never be overwritten on load.
+      if (hasOldLabel || hasOldBg) {
         await Template.updateOne(
           { _id: existing._id },
           {
@@ -610,59 +667,33 @@ export async function GET(req: Request) {
               name: official.name,
               backgroundUrl: official.backgroundUrl,
               backgroundPublicId: official.backgroundPublicId,
-              width: official.width,
-              height: official.height,
               elements: official.getElements(),
             },
           }
         );
-      } else {
-        const els = (existing.elements || []) as Array<Record<string, unknown>>;
-        const hasOldLabel = els.some((e) => e.id === "el_certify_label");
-        const hasOldBg =
-          existing.backgroundUrl?.includes("softmusk-template.png") ||
-          existing.backgroundUrl?.includes("media_1788889318565");
-        // Only migrate genuinely legacy layouts. User edits (moved/recolored/deleted
-        // elements) must never be overwritten on load.
-        if (hasOldLabel || hasOldBg) {
-          await Template.updateOne(
-            { _id: existing._id },
-            {
-              $set: {
-                name: official.name,
-                backgroundUrl: official.backgroundUrl,
-                backgroundPublicId: official.backgroundPublicId,
-                elements: official.getElements(),
-              },
-            }
-          );
-        }
       }
     }
-
-    templates = await Template.find({ institutionId }).sort({ createdAt: -1 });
-
-    return NextResponse.json({ success: true, templates });
-  } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : "Fetch templates error";
-    return NextResponse.json({ error: errorMsg }, { status: 500 });
   }
 }
 
 export async function DELETE(req: Request) {
   try {
-    await dbConnect();
-    const auth = verifyAuthToken(req);
-    if (!auth) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    const session = await requireSession(req, { roles: ["super_admin", "admin"] }); // deleting is admin-only, like applications/programs/assets
+    const id = new URL(req.url).searchParams.get("id");
+    if (!isValidObjectId(id)) throw new ApiError(400, "Template ID is required");
 
-    const { searchParams } = new URL(req.url);
-    const id = searchParams.get("id");
-    if (!id) return NextResponse.json({ error: "Template ID is required" }, { status: 400 });
+    const inUse = await CertificateSetup.countDocuments({ institutionId: session.institutionId, templateId: id });
+    if (inUse > 0) {
+      throw new ApiError(
+        409,
+        `This design is used by ${inUse} document setup${inUse === 1 ? "" : "s"}. Switch them to another design first.`
+      );
+    }
 
-    await Template.deleteOne({ _id: id });
+    const result = await Template.deleteOne({ _id: id, institutionId: session.institutionId });
+    if (result.deletedCount === 0) throw new ApiError(404, "Template not found");
     return NextResponse.json({ success: true });
   } catch (err: unknown) {
-    const errorMsg = err instanceof Error ? err.message : "Delete template error";
-    return NextResponse.json({ error: errorMsg }, { status: 500 });
+    return apiError(err, "Delete template error");
   }
 }

@@ -12,6 +12,7 @@ import {
   Award,
 } from "lucide-react";
 import OfficialStamp from "@/components/OfficialStamp";
+import { ThemeToggle } from "@/components/theme";
 
 interface VerificationData {
   verified: boolean;
@@ -21,10 +22,14 @@ interface VerificationData {
   issuedAt?: string;
   pdfUrl?: string;
   pngUrl?: string;
+  documentType?: "certificate" | "offer_letter";
   recipientData?: Record<string, unknown>;
   institution?: {
     name: string;
     code: string;
+    logoUrl?: string;
+    tagline?: string;
+    website?: string;
   };
   message?: string;
 }
@@ -60,7 +65,7 @@ export default function VerificationPage({ params }: { params: Promise<{ code: s
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-slate-50 text-slate-700 flex flex-col justify-center items-center p-4">
+      <div className="min-h-screen bg-[var(--background)] text-slate-700 flex flex-col justify-center items-center p-4">
         <div className="animate-spin rounded-full h-10 w-10 border-b-2 border-sky-600 mb-4" />
         <p className="text-xs text-slate-500 font-mono">Verifying Certificate Authenticity Token...</p>
       </div>
@@ -75,10 +80,20 @@ export default function VerificationPage({ params }: { params: Promise<{ code: s
   );
 
   const isRevoked = data?.status === "revoked";
+  const isOffer = data?.documentType === "offer_letter";
+  const docLabel = isOffer ? "Offer Letter" : "Certificate";
+  const tenantLogo = data?.institution?.logoUrl;
 
   return (
-    <div className="min-h-screen bg-slate-50/70 flex flex-col justify-center items-center p-3 sm:p-6 py-6 sm:py-10 selection:bg-sky-100">
-      <div className="w-full max-w-lg bg-white border border-slate-200/90 rounded-2xl p-4 sm:p-7 shadow-xl space-y-5 sm:space-y-6">
+    <div className="relative isolate min-h-screen overflow-x-clip flex flex-col justify-center items-center p-3 sm:p-6 py-6 sm:py-10">
+      <div aria-hidden className="pointer-events-none fixed inset-0 -z-10 overflow-hidden">
+        <div className="absolute inset-0 bg-[var(--background)]" />
+        <div className={`absolute left-1/2 top-[-160px] h-[480px] w-[760px] max-w-[150vw] -translate-x-1/2 rounded-full blur-[110px] animate-aurora opacity-[0.18] dark:opacity-[0.3] ${isRevoked ? "bg-rose-500" : "bg-sky-500"}`} />
+        <div className="absolute bottom-[-140px] right-[-80px] h-[380px] w-[380px] rounded-full bg-emerald-500 opacity-[0.08] blur-[110px] animate-aurora [animation-delay:-9s] dark:opacity-[0.14]" />
+        <div className="absolute inset-0 bg-grid opacity-50 mask-radial" />
+      </div>
+      <ThemeToggle className="fixed right-4 top-4 z-20 glass" />
+      <div className="glow-border w-full max-w-lg bg-white border border-slate-200/90 rounded-2xl p-4 sm:p-7 shadow-xl space-y-5 sm:space-y-6 animate-pop dark:shadow-[0_30px_80px_-24px_rgb(0_0_0/0.8)]">
         
         {/* Header - Softmusk Branding or Generic / Multi-tenant Branding */}
         {isSoftmusk ? (
@@ -86,7 +101,7 @@ export default function VerificationPage({ params }: { params: Promise<{ code: s
             {/* Dual Softmusk Circular Official Seals */}
             <div className="flex items-center justify-center gap-3 sm:gap-4 mb-3.5">
               {/* Belgaum Seal */}
-              <div className="relative w-20 h-20 sm:w-24 sm:h-24 bg-white rounded-full p-1 border-2 border-slate-200 shadow-md flex items-center justify-center group transition-transform hover:scale-105 overflow-hidden">
+              <div className="light-island relative w-20 h-20 sm:w-24 sm:h-24 bg-white rounded-full p-1 border-2 border-slate-200 shadow-md flex items-center justify-center group transition-transform hover:scale-105 overflow-hidden">
                 <Image
                   src="/softmusk-seal-belgaum.png"
                   alt="Softmusk Official Seal"
@@ -98,7 +113,7 @@ export default function VerificationPage({ params }: { params: Promise<{ code: s
               </div>
 
               {/* Nipani Seal */}
-              <div className="relative w-20 h-20 sm:w-24 sm:h-24 bg-white rounded-full p-1 border-2 border-slate-200 shadow-md flex items-center justify-center group transition-transform hover:scale-105 overflow-hidden">
+              <div className="light-island relative w-20 h-20 sm:w-24 sm:h-24 bg-white rounded-full p-1 border-2 border-slate-200 shadow-md flex items-center justify-center group transition-transform hover:scale-105 overflow-hidden">
                 <Image
                   src="/softmusk-seal-nipani.png"
                   alt="Softmusk Official Seal"
@@ -130,22 +145,20 @@ export default function VerificationPage({ params }: { params: Promise<{ code: s
           </div>
         ) : (
           <div className="flex flex-col items-center text-center">
-            <div className="relative w-16 h-16 bg-white border border-slate-200 rounded-2xl flex items-center justify-center p-2 mb-3.5 shadow-xs">
-              <Image
-                src="/onqeva-logo.png"
-                alt="Onqeva Logo"
-                width={50}
-                height={50}
-                className="object-contain"
-                priority
-              />
+            <div className="light-island relative w-16 h-16 bg-white border border-slate-200 rounded-2xl flex items-center justify-center p-2 mb-3.5 shadow-xs">
+              {tenantLogo ? (
+                // eslint-disable-next-line @next/next/no-img-element
+                <img src={tenantLogo} alt={`${data?.institution?.name || "Issuer"} logo`} className="max-h-[50px] max-w-[50px] object-contain" />
+              ) : (
+                <Image src="/onqeva-logo.png" alt="Onqeva Logo" width={50} height={50} className="object-contain" priority />
+              )}
             </div>
             <h1 className="text-xl font-bold tracking-tight text-slate-900">
               {data?.institution?.name ? `${data.institution.name} Verification Registry` : "Onqeva Verification Registry"}
             </h1>
             <p className="text-xs text-slate-500 mt-1 flex items-center justify-center gap-1.5">
               <ShieldCheck size={14} className="text-sky-600" />
-              <span>Multi-Tenant Cryptographic Authenticity Network</span>
+              <span>{data?.institution?.tagline || "Official document verification"}</span>
             </p>
           </div>
         )}
@@ -165,14 +178,14 @@ export default function VerificationPage({ params }: { params: Promise<{ code: s
           <div className="space-y-4">
             <div className="bg-red-50 border border-red-300 rounded-xl p-5 text-center space-y-2">
               <AlertTriangle className="text-red-600 mx-auto" size={36} />
-              <h2 className="text-base font-bold text-red-800 uppercase tracking-wide">Certificate Revoked</h2>
+              <h2 className="text-base font-bold text-red-800 uppercase tracking-wide">{docLabel} Revoked</h2>
               <p className="text-xs text-red-600 leading-relaxed">
-                This certificate has been officially revoked by the issuing institution ({data.institution?.name || "Softmusk Info Pvt. Ltd."}) and is no longer valid.
+                This {docLabel.toLowerCase()} has been officially revoked by the issuing institution ({data.institution?.name || "Softmusk Info Pvt. Ltd."}) and is no longer valid.
               </p>
             </div>
             <div className="bg-slate-50 border border-slate-200 rounded-xl p-4 text-xs space-y-2">
               <div className="flex justify-between border-b border-slate-200 pb-2">
-                <span className="text-slate-500">Certificate No</span>
+                <span className="text-slate-500">{isOffer ? "Reference No" : "Certificate No"}</span>
                 <span className="font-mono font-bold text-slate-700">{data.certificateNumber}</span>
               </div>
               <div className="flex justify-between">
@@ -189,7 +202,7 @@ export default function VerificationPage({ params }: { params: Promise<{ code: s
                 <CheckCircle className="text-emerald-600 shrink-0 mt-0.5 sm:mt-0" size={26} />
                 <div>
                   <h3 className="font-bold text-emerald-800 text-xs sm:text-sm tracking-wide flex items-center gap-2 flex-wrap">
-                    <span>AUTHENTICATED CREDENTIAL</span>
+                    <span>{isOffer ? "AUTHENTIC OFFER LETTER" : "AUTHENTICATED CREDENTIAL"}</span>
                     <span className="bg-emerald-100 text-emerald-800 font-semibold uppercase text-[10px] px-2 py-0.5 rounded-full border border-emerald-200">
                       {data.status || "ISSUED"}
                     </span>
@@ -204,7 +217,7 @@ export default function VerificationPage({ params }: { params: Promise<{ code: s
               <div className="shrink-0 flex items-center justify-center gap-2">
                 {isSoftmusk ? (
                   <>
-                    <div className="relative w-14 h-14 sm:w-16 sm:h-16 rounded-full border border-emerald-600/30 bg-white p-0.5 shadow-xs flex items-center justify-center overflow-hidden">
+                    <div className="light-island relative w-14 h-14 sm:w-16 sm:h-16 rounded-full border border-emerald-600/30 bg-white p-0.5 shadow-xs flex items-center justify-center overflow-hidden">
                       <Image
                         src="/softmusk-seal-belgaum.png"
                         alt="Softmusk Official Seal"
@@ -213,7 +226,7 @@ export default function VerificationPage({ params }: { params: Promise<{ code: s
                         className="w-full h-full object-contain rounded-full"
                       />
                     </div>
-                    <div className="relative w-14 h-14 sm:w-16 sm:h-16 rounded-full border border-emerald-600/30 bg-white p-0.5 shadow-xs flex items-center justify-center overflow-hidden">
+                    <div className="light-island relative w-14 h-14 sm:w-16 sm:h-16 rounded-full border border-emerald-600/30 bg-white p-0.5 shadow-xs flex items-center justify-center overflow-hidden">
                       <Image
                         src="/softmusk-seal-nipani.png"
                         alt="Softmusk Official Seal"
@@ -239,7 +252,7 @@ export default function VerificationPage({ params }: { params: Promise<{ code: s
             {/* Credential Data Record */}
             <div className="bg-slate-50/70 border border-slate-200 rounded-xl p-4 sm:p-5 space-y-3 text-xs">
               <div className="flex justify-between items-center border-b border-slate-200/80 pb-2.5">
-                <span className="text-slate-500 shrink-0 font-medium">Certificate No</span>
+                <span className="text-slate-500 shrink-0 font-medium">{isOffer ? "Reference No" : "Certificate No"}</span>
                 <span className="font-mono font-bold text-sky-600 text-xs sm:text-sm">{data.certificateNumber}</span>
               </div>
 
@@ -340,7 +353,7 @@ export default function VerificationPage({ params }: { params: Promise<{ code: s
                     className="flex-1 flex items-center justify-center gap-2 bg-slate-100 hover:bg-slate-200 active:bg-slate-300 text-slate-700 font-medium py-2.5 px-4 rounded-xl text-xs transition-colors border border-slate-200"
                   >
                     <ExternalLink size={14} />
-                    <span>Preview Certificate</span>
+                    <span>Preview {docLabel}</span>
                   </a>
                 )}
               </div>
@@ -369,7 +382,7 @@ export default function VerificationPage({ params }: { params: Promise<{ code: s
               rel="noopener noreferrer"
               className="inline-flex items-center gap-1.5 font-bold text-slate-800 hover:text-sky-600 text-xs transition-colors group"
             >
-              <div className="w-5 h-5 relative rounded-md bg-white border border-slate-200 shadow-2xs flex items-center justify-center p-0.5 shrink-0 group-hover:border-sky-300 transition-colors">
+              <div className="light-island w-5 h-5 relative rounded-md bg-white border border-slate-200 shadow-2xs flex items-center justify-center p-0.5 shrink-0 group-hover:border-sky-300 transition-colors">
                 <Image
                   src="/onqeva-logo.png"
                   alt="Onqeva Logo"
