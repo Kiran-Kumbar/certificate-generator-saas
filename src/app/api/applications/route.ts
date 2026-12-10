@@ -1,4 +1,4 @@
-import { NextResponse } from "next/server";
+import { after, NextResponse } from "next/server";
 import mongoose from "mongoose";
 import { Application, Certificate, Program } from "@/models";
 import { ApiError, apiError, isValidObjectId, requireSession } from "@/lib/tenant";
@@ -17,7 +17,8 @@ function escapeRegex(s: string) {
 export async function GET(req: Request) {
   try {
     const session = await requireSession(req, { roles: ["super_admin", "admin", "staff"] });
-    await ensureSoftmuskOfferLetter(session.institution, session.userId).catch((e) => console.warn("softmusk offer letter", e));
+    // One-time setup; the list doesn't need it, so it runs after the response is sent.
+    after(() => ensureSoftmuskOfferLetter(session.institution, session.userId).catch((e) => console.warn("softmusk offer letter", e)));
     const url = new URL(req.url);
     const programId = url.searchParams.get("programId");
     const status = url.searchParams.get("status");

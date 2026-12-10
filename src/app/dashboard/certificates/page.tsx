@@ -267,30 +267,32 @@ export default function CertificatesPage() {
   }, [editCert]);
 
   const fetchData = async () => {
-    setLoadingData(!isCached("/api/certificates?type=all", "/api/setups"));
-    try {
-      const [certsRes, setupsRes, batchesRes] = await Promise.all([
-        cachedFetch("/api/certificates?type=all"),
-        cachedFetch("/api/setups"),
-        cachedFetch("/api/batches").catch(() => null),
-      ]);
-      const certsData = await certsRes.json();
-      const setupsData = await setupsRes.json();
-      const batchesData = batchesRes && batchesRes.ok ? await batchesRes.json().catch(() => ({})) : {};
-
-      if (certsData.certificates) setCertificates(certsData.certificates);
-      if (Array.isArray(batchesData.batches)) setBatches(batchesData.batches);
-      if (setupsData.setups) {
-        setSetups(setupsData.setups);
-        if (setupsData.setups.length > 0 && !selectedSetupId) {
-          setSelectedSetupId(setupsData.setups[0]._id);
+    setLoadingData(!isCached("/api/certificates?type=all"));
+    // Each part renders as soon as it arrives: the document list doesn't wait for setups or batches.
+    const certs = cachedFetch("/api/certificates?type=all")
+      .then((r) => r.json())
+      .then((d) => {
+        if (d.certificates) setCertificates(d.certificates);
+      })
+      .finally(() => setLoadingData(false));
+    const setupsJob = cachedFetch("/api/setups")
+      .then((r) => r.json())
+      .then((d) => {
+        if (d.setups) {
+          setSetups(d.setups);
+          if (d.setups.length > 0) setSelectedSetupId((cur) => cur || d.setups[0]._id);
         }
-      }
-    } catch (e) {
-      console.error(e);
+      });
+    const batchesJob = cachedFetch("/api/batches")
+      .then((r) => (r.ok ? r.json() : {}))
+      .then((d: { batches?: BatchItem[] }) => {
+        if (Array.isArray(d.batches)) setBatches(d.batches);
+      })
+      .catch(() => undefined);
+    const results = await Promise.allSettled([certs, setupsJob, batchesJob]);
+    if (results.slice(0, 2).some((r) => r.status === "rejected")) {
+      console.error(results);
       error("Failed to load certificates and setups", "Network Error");
-    } finally {
-      setLoadingData(false);
     }
   };
 

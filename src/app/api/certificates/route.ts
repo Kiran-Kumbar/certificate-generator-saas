@@ -57,7 +57,8 @@ export async function GET(req: Request) {
     const certificates = await Certificate.find(filter)
       .populate({ path: "setupId", match: { institutionId: session.institutionId } })
       .populate({ path: "batchId", select: "name createdAt total", match: { institutionId: session.institutionId } })
-      .sort({ createdAt: -1 });
+      .sort({ createdAt: -1 })
+      .lean();
 
     return NextResponse.json({ success: true, certificates });
   } catch (err: unknown) {

@@ -1,5 +1,5 @@
 import mongoose from "mongoose";
-import { CertificateSetup, Program, Template, type IInstitution } from "@/models";
+import { Certificate, CertificateBatch, CertificateSetup, Program, Template, type IInstitution } from "@/models";
 import { runOnce } from "@/lib/once";
 import { isSoftmuskTenant, SOFTMUSK_OFFER_NAME } from "@/services/starter-kit";
 import type { CertificateElement } from "@/types/template";
@@ -235,6 +235,34 @@ export async function seedSoftmuskOfferLetter(
   }
 }
 
+/**
+ * Remove the generic "Offer Letter" setup and design the starter kit made, now that Softmusk
+ * has its official letter. Anything still in use (a program points at it, or documents were
+ * issued with it) is kept.
+ */
+export async function removeStarterOfferLetter(institutionId: mongoose.Types.ObjectId) {
+  const official = await CertificateSetup.exists({ institutionId, name: SOFTMUSK_OFFER_NAME });
+  if (!official) return;
+
+  const setups = await CertificateSetup.find({ institutionId, kind: "offer_letter", name: "Offer Letter" })
+    .select("_id templateId")
+    .lean();
+  for (const s of setups) {
+    const used =
+      (await Program.exists({ institutionId, $or: [{ offerSetupId: s._id }, { certificateSetupId: s._id }] })) ||
+      (await Certificate.exists({ institutionId, setupId: s._id })) ||
+      (await CertificateBatch.exists({ institutionId, setupId: s._id }));
+    if (!used) await CertificateSetup.deleteOne({ _id: s._id, institutionId });
+  }
+
+  const templates = await Template.find({ institutionId, kind: "offer_letter", name: "Offer Letter" }).select("_id").lean();
+  for (const t of templates) {
+    if (!(await CertificateSetup.exists({ institutionId, templateId: t._id }))) {
+      await Template.deleteOne({ _id: t._id, institutionId });
+    }
+  }
+}
+
 /** Run the Softmusk offer letter seed for this tenant (once per process, per tenant). */
 export async function ensureSoftmuskOfferLetter(
   inst: IInstitution | null | undefined,
@@ -243,6 +271,12 @@ export async function ensureSoftmuskOfferLetter(
 ) {
   if (!inst || !isSoftmuskTenant(inst)) return;
   const institutionId = inst._id as mongoose.Types.ObjectId;
-  if (reset) return seedSoftmuskOfferLetter(institutionId, userId, true);
-  return runOnce(`softmusk-offer-letter:${institutionId}`, () => seedSoftmuskOfferLetter(institutionId, userId));
+  if (reset) {
+    await seedSoftmuskOfferLetter(institutionId, userId, true);
+    return removeStarterOfferLetter(institutionId);
+  }
+  return runOnce(`softmusk-offer-letter:${institutionId}`, async () => {
+    await seedSoftmuskOfferLetter(institutionId, userId);
+    await removeStarterOfferLetter(institutionId);
+  });
 }

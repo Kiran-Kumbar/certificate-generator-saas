@@ -40,24 +40,26 @@ export default function SetupsPage() {
   const [creating, setCreating] = useState(false);
 
   const fetchData = async () => {
-    setLoadingData(!isCached("/api/setups", "/api/templates"));
-    try {
-      const [setupsRes, tmplRes] = await Promise.all([cachedFetch("/api/setups"), cachedFetch("/api/templates")]);
-      const setupsData = await setupsRes.json();
-      const tmplData = await tmplRes.json();
-
-      if (setupsData.setups) setSetups(setupsData.setups);
-      if (tmplData.templates) {
-        setTemplates(tmplData.templates);
-        if (tmplData.templates.length > 0 && !templateId) {
-          setTemplateId(tmplData.templates[0]._id);
+    setLoadingData(!isCached("/api/setups"));
+    // Setups show as soon as they arrive; the design list fills in on its own.
+    const setupsJob = cachedFetch("/api/setups")
+      .then((r) => r.json())
+      .then((d) => {
+        if (d.setups) setSetups(d.setups);
+      })
+      .finally(() => setLoadingData(false));
+    const templatesJob = cachedFetch("/api/templates")
+      .then((r) => r.json())
+      .then((d) => {
+        if (d.templates) {
+          setTemplates(d.templates);
+          if (d.templates.length > 0) setTemplateId((cur) => cur || d.templates[0]._id);
         }
-      }
-    } catch (e) {
-      console.error(e);
+      });
+    const results = await Promise.allSettled([setupsJob, templatesJob]);
+    if (results.some((r) => r.status === "rejected")) {
+      console.error(results);
       error("Failed to load program setups", "Network Error");
-    } finally {
-      setLoadingData(false);
     }
   };
 

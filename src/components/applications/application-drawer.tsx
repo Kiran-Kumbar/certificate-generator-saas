@@ -1,9 +1,11 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
+import { invalidateCache } from "@/lib/client-cache";
 import {
   Award,
   CheckCircle2,
+  Download,
   ExternalLink,
   FileText,
   Mail,
@@ -112,6 +114,8 @@ function DrawerBody({
   const [editErrors, setEditErrors] = useState<Record<string, string>>({});
   const [notes, setNotes] = useState("");
   const [emailing, setEmailing] = useState<string | null>(null);
+  // The document that was just issued here, so it can be shown front and centre.
+  const [fresh, setFresh] = useState<string | null>(null);
 
   const load = useCallback(
     () =>
@@ -149,6 +153,11 @@ function DrawerBody({
       });
       setDetail(d);
       toast.success(ACTION_DONE[action]);
+      const issued = action === "issue_offer" ? d.offerLetter : action === "issue_certificate" ? d.certificate : null;
+      if (issued) {
+        setFresh(issued._id);
+        invalidateCache("/api/certificates");
+      }
       setConfirm(null);
       setCertOpen(false);
       onChanged();
@@ -359,6 +368,7 @@ function DrawerBody({
               <div className="grid gap-3 sm:grid-cols-2">
                 <DocCard
                   kind="offer"
+                  fresh={fresh}
                   doc={detail.offerLetter}
                   emailing={emailing}
                   onEmail={emailDoc}
@@ -388,6 +398,7 @@ function DrawerBody({
                 />
                 <DocCard
                   kind="certificate"
+                  fresh={fresh}
                   doc={detail.certificate}
                   emailing={emailing}
                   onEmail={emailDoc}
@@ -572,8 +583,10 @@ function DocCard({
   empty,
   emailing,
   onEmail,
+  fresh,
 }: {
   kind: "offer" | "certificate";
+  fresh?: string | null;
   doc: DocSummary | null;
   empty: React.ReactNode;
   emailing: string | null;
@@ -595,8 +608,21 @@ function DocCard({
   }
 
   const revoked = doc.status === "revoked";
+  const isFresh = fresh === doc._id;
   return (
-    <div className="rounded-[14px] border border-slate-200/80 bg-white p-4 shadow-xs">
+    <div
+      ref={isFresh ? (el) => el?.scrollIntoView({ behavior: "smooth", block: "center" }) : undefined}
+      className={cn(
+        "rounded-[14px] border bg-white p-4 shadow-xs transition-shadow",
+        isFresh ? "border-emerald-300 ring-4 ring-emerald-100 animate-pop" : "border-slate-200/80"
+      )}
+    >
+      {isFresh && (
+        <div className="-mx-4 -mt-4 mb-3 flex items-center gap-2 rounded-t-[13px] bg-emerald-50 px-4 py-2 text-[12px] font-medium text-emerald-800">
+          <CheckCircle2 size={14} />
+          Ready. View it, download it or email it to the student.
+        </div>
+      )}
       <div className="flex items-start justify-between gap-3">
         <div className="flex items-center gap-2 text-[13px] font-semibold text-slate-900">
           <span className="inline-flex h-8 w-8 items-center justify-center rounded-[9px] bg-sky-50 text-sky-700">
@@ -621,6 +647,14 @@ function DocCard({
           <ExternalLink size={14} />
           View PDF
         </a>
+        <a
+          href={`/api/certificates/${doc._id}/pdf?download=1`}
+          className={buttonClass("ghost", "sm", "h-10 sm:h-8")}
+          aria-label="Download PDF"
+          title="Download PDF"
+        >
+          <Download size={14} />
+        </a>
         {doc.verificationToken && (
           <a
             href={`/verify/${encodeURIComponent(doc.verificationToken)}`}
@@ -634,7 +668,7 @@ function DocCard({
         )}
         {!revoked && (
           <Button
-            variant="ghost"
+            variant={isFresh && !doc.lastEmailedAt ? "primary" : "ghost"}
             size="sm"
             className="h-10 sm:h-8"
             icon={<Send size={14} />}

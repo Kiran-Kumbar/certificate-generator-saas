@@ -2,6 +2,7 @@
 
 import { AlertCircle, Award, CheckCircle2, FileText, PlayCircle, X, XCircle } from "lucide-react";
 import { Button, Modal } from "@/components/ui/kit";
+import type { DocSummary } from "./shared";
 
 export type BulkAction = "issue_offer" | "start" | "complete" | "issue_certificate" | "reject";
 
@@ -17,7 +18,7 @@ export interface BulkResult {
   action: BulkAction;
   succeeded: number;
   failed: number;
-  results: { id: string; ok: boolean; error?: string }[];
+  results: { id: string; ok: boolean; error?: string; status?: string; reused?: boolean; document?: DocSummary }[];
   names: Record<string, string>;
 }
 

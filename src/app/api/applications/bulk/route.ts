@@ -11,6 +11,15 @@ import { getAppBaseUrl } from "@/services/certificate-engine";
 
 export const maxDuration = 300;
 
+interface BulkItemResult {
+  id: string;
+  ok: boolean;
+  error?: string;
+  status?: string;
+  reused?: boolean;
+  document?: Record<string, unknown>;
+}
+
 /**
  * Run one action on many applications: { ids: string[], action, certificateData? }.
  * Documents are generated one at a time so a failure only affects its own row.
@@ -42,20 +51,41 @@ export async function POST(req: Request) {
     const by = session.user.name || session.user.email;
     const baseUrl = getAppBaseUrl(req);
 
-    const results: { id: string; ok: boolean; error?: string }[] = [];
+    const results: BulkItemResult[] = [];
     for (const app of apps) {
       try {
         const program = programMap.get(String(app.programId));
         if (!program) throw new Error("Program not found");
-        if (action === "issue_offer") {
-          await issueOfferLetter({ institution: session.institution, program, app, baseUrl, by, extra });
-        } else if (action === "issue_certificate") {
-          await issueApplicationCertificate({ institution: session.institution, program, app, baseUrl, by, extra });
+        let doc: Awaited<ReturnType<typeof issueOfferLetter>> | null = null;
+        let reused = false;
+        if (action === "issue_offer" || action === "issue_certificate") {
+          const before = String((action === "issue_offer" ? app.offerLetterId : app.certificateId) || "");
+          const issue = action === "issue_offer" ? issueOfferLetter : issueApplicationCertificate;
+          doc = await issue({ institution: session.institution, program, app, baseUrl, by, extra });
+          reused = Boolean(before) && before === String(doc._id);
         } else {
           applyTransition(app, action, by);
           await app.save();
         }
-        results.push({ id: String(app._id), ok: true });
+        results.push({
+          id: String(app._id),
+          ok: true,
+          status: app.status,
+          ...(doc
+            ? {
+                reused,
+                document: {
+                  _id: String(doc._id),
+                  certificateNumber: doc.certificateNumber,
+                  status: doc.status,
+                  documentType: doc.documentType,
+                  verificationToken: doc.verificationToken,
+                  issuedAt: doc.issuedAt,
+                  lastEmailedAt: doc.lastEmailedAt,
+                },
+              }
+            : {}),
+        });
       } catch (e) {
         results.push({ id: String(app._id), ok: false, error: e instanceof Error ? e.message : "Failed" });
       }

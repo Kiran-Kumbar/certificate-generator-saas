@@ -12,7 +12,8 @@ export async function serveDocumentFile(req: Request, id: string, kind: "pdf" | 
   await dbConnect();
   if (!isValidObjectId(id)) return new NextResponse("Not found", { status: 404 });
 
-  const token = new URL(req.url).searchParams.get("t");
+  const params = new URL(req.url).searchParams;
+  const token = params.get("t");
   let filter: Record<string, unknown>;
   if (token) {
     filter = { _id: id, verificationToken: token };
@@ -44,7 +45,7 @@ export async function serveDocumentFile(req: Request, id: string, kind: "pdf" | 
     status: 200,
     headers: {
       "Content-Type": kind === "pdf" ? "application/pdf" : "image/png",
-      "Content-Disposition": `inline; filename="${filename}"`,
+      "Content-Disposition": `${params.get("download") ? "attachment" : "inline"}; filename="${filename}"`,
       "Cache-Control": "private, no-store",
       "X-Content-Type-Options": "nosniff",
     },

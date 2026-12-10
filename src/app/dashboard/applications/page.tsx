@@ -1,7 +1,7 @@
 "use client";
 
-import { Suspense, useEffect, useMemo, useState } from "react";
-import { peekJSON } from "@/lib/client-cache";
+import { Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { invalidateCache, peekJSON } from "@/lib/client-cache";
 import { useRouter, useSearchParams } from "next/navigation";
 import { ChevronLeft, ChevronRight, ClipboardList, Download, Plus, Search, SearchX, X } from "lucide-react";
 import { Button, Card, ConfirmDialog, PageHeader, Segmented, Select, Spinner, formatDate } from "@/components/ui/kit";
@@ -14,6 +14,7 @@ import { AddStudentModal } from "@/components/applications/add-student-modal";
 import { ApplicationDrawer } from "@/components/applications/application-drawer";
 import { BULK_LABEL, BulkBar, BulkResultModal, type BulkAction, type BulkResult } from "@/components/applications/bulk-actions";
 import { CertificateDataModal } from "@/components/applications/certificate-data-modal";
+import { IssueRunModal, type IssueItem, type IssueRun } from "@/components/applications/issue-run-modal";
 import {
   DocChip,
   StatusBadge,
@@ -70,6 +71,8 @@ function ApplicationsView() {
   const [bulkCertOpen, setBulkCertOpen] = useState(false);
   const [bulkRejectOpen, setBulkRejectOpen] = useState(false);
   const [bulkResult, setBulkResult] = useState<BulkResult | null>(null);
+  const [issueRun, setIssueRun] = useState<IssueRun | null>(null);
+  const stopIssue = useRef(false);
 
   const queryKey = JSON.stringify([programId, status, q, page, reloadKey]);
   const listUrl = useMemo(() => {
@@ -169,7 +172,48 @@ function ApplicationsView() {
     });
 
   /* ------------------------------- Bulk ------------------------------- */
+  /** Issue documents one student at a time, showing each one in the panel as soon as it's ready. */
+  const runIssue = async (action: "issue_offer" | "issue_certificate", certificateData?: Record<string, string>) => {
+    const byId = new Map(rows.map((r) => [r._id, r]));
+    const ids = [...selected].filter((id) => byId.has(id));
+    if (!ids.length) return;
+    const patch = (id: string, change: Partial<IssueItem>) =>
+      setIssueRun((run) => run && { ...run, items: run.items.map((i) => (i.id === id ? { ...i, ...change } : i)) });
+
+    stopIssue.current = false;
+    setBulkCertOpen(false);
+    setSelected(new Set());
+    setBulkBusy(action);
+    setIssueRun({
+      action,
+      running: true,
+      items: ids.map((id) => ({ id, name: byId.get(id)?.studentName || "Student", email: byId.get(id)?.email, state: "queued" })),
+    });
+
+    for (const id of ids) {
+      if (stopIssue.current) break;
+      patch(id, { state: "working" });
+      try {
+        const res = await requestJson<{ results: BulkResult["results"] }>("/api/applications/bulk", {
+          method: "POST",
+          body: { ids: [id], action, ...(certificateData ? { certificateData } : {}) },
+        });
+        const r = res.results[0];
+        if (r?.ok && r.document) patch(id, { state: "done", document: r.document, reused: r.reused });
+        else patch(id, { state: "failed", error: r?.error || "Not found" });
+      } catch (e) {
+        patch(id, { state: "failed", error: errorMessage(e, "Failed") });
+      }
+    }
+
+    setIssueRun((run) => run && { ...run, running: false, stopped: stopIssue.current });
+    setBulkBusy(null);
+    invalidateCache("/api/certificates");
+    reload();
+  };
+
   const runBulk = async (action: BulkAction, certificateData?: Record<string, string>) => {
+    if (action === "issue_offer" || action === "issue_certificate") return runIssue(action, certificateData);
     const ids = [...selected];
     if (!ids.length) return;
     const names = Object.fromEntries(rows.map((r) => [r._id, r.studentName]));
@@ -545,6 +589,18 @@ function ApplicationsView() {
         onClose={() => setBulkRejectOpen(false)}
       />
       <BulkResultModal result={bulkResult} onClose={() => setBulkResult(null)} />
+      <IssueRunModal
+        run={issueRun}
+        onStop={() => {
+          stopIssue.current = true;
+          setIssueRun((run) => run && { ...run, stopped: true });
+        }}
+        onClose={() => setIssueRun(null)}
+        onEmailed={(id) => {
+          setIssueRun((run) => run && { ...run, items: run.items.map((i) => (i.id === id ? { ...i, emailed: true } : i)) });
+          reload();
+        }}
+      />
 
       <AddStudentModal
         open={addOpen}

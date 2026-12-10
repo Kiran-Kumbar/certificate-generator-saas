@@ -574,9 +574,14 @@ export default function TemplateEditorPage() {
 
   const fetchData = async () => {
     try {
-      const [tmplRes, assetRes] = await Promise.all([cachedFetch("/api/templates"), cachedFetch("/api/assets")]);
-      const tmplData = await tmplRes.json();
-      const assetData = await assetRes.json();
+      // Assets load alongside but never hold up the designs.
+      cachedFetch("/api/assets")
+        .then((r) => r.json())
+        .then((d) => {
+          if (d.assets) setAssets(d.assets);
+        })
+        .catch((e) => console.error(e));
+      const tmplData = await (await cachedFetch("/api/templates")).json();
 
       if (tmplData.templates) {
         setTemplates(tmplData.templates);
@@ -595,7 +600,6 @@ export default function TemplateEditorPage() {
           loadTemplateIntoEditor(tmplData.templates[0]);
         }
       }
-      if (assetData.assets) setAssets(assetData.assets);
     } catch (e) {
       console.error(e);
     }
