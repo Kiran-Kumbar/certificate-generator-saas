@@ -14,6 +14,9 @@ import { uploadToCloudinary } from "@/services/storage";
 import { DEFAULT_ACCENT, DEFAULT_PRIMARY, publicBranding, slugify } from "@/lib/tenant";
 import type { CertificateElement } from "@/types/template";
 
+/** Name of Softmusk's official offer letter template and setup (see softmusk-offer-letter.ts). */
+export const SOFTMUSK_OFFER_NAME = "Softmusk Internship Offer Letter";
+
 /** The original tenant keeps its hand-made official designs. */
 export function isSoftmuskTenant(inst: IInstitution | null | undefined) {
   if (!inst) return false;
@@ -424,16 +427,21 @@ export async function ensureStarterKit(inst: IInstitution, userId: mongoose.Type
   inst.starterKitAt = claimed.starterKitAt;
 
   try {
-    const offerTemplate = await createStarterTemplate(inst, "offer_letter", userId);
-    const offerSetup = await CertificateSetup.create({
-      institutionId: inst._id,
-      name: "Offer Letter",
-      kind: "offer_letter",
-      templateId: offerTemplate._id,
-      programText: STARTER_OFFER_TEXT,
-      variables: SETUP_VARIABLES,
-      createdBy: userId,
-    });
+    // Softmusk has its own official offer letter; use it when it already exists.
+    const officialOffer = isSoftmuskTenant(inst)
+      ? await CertificateSetup.findOne({ institutionId: inst._id, kind: "offer_letter", name: SOFTMUSK_OFFER_NAME })
+      : null;
+    const offerSetup =
+      officialOffer ||
+      (await CertificateSetup.create({
+        institutionId: inst._id,
+        name: "Offer Letter",
+        kind: "offer_letter",
+        templateId: (await createStarterTemplate(inst, "offer_letter", userId))._id,
+        programText: STARTER_OFFER_TEXT,
+        variables: SETUP_VARIABLES,
+        createdBy: userId,
+      }));
 
     let certificateSetupId: mongoose.Types.ObjectId | undefined;
     if (isSoftmuskTenant(inst)) {

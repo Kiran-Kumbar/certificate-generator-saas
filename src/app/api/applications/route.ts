@@ -5,6 +5,7 @@ import { ApiError, apiError, isValidObjectId, requireSession } from "@/lib/tenan
 import { validateSubmission, type FormField } from "@/lib/program-form";
 import { issueOfferLetter, nextReferenceNo } from "@/services/applications";
 import { getAppBaseUrl } from "@/services/certificate-engine";
+import { ensureSoftmuskOfferLetter } from "@/services/softmusk-offer-letter";
 
 const STATUSES = new Set(["submitted", "offer_issued", "in_progress", "completed", "certified", "rejected", "withdrawn"]);
 
@@ -16,6 +17,7 @@ function escapeRegex(s: string) {
 export async function GET(req: Request) {
   try {
     const session = await requireSession(req, { roles: ["super_admin", "admin", "staff"] });
+    await ensureSoftmuskOfferLetter(session.institution, session.userId).catch((e) => console.warn("softmusk offer letter", e));
     const url = new URL(req.url);
     const programId = url.searchParams.get("programId");
     const status = url.searchParams.get("status");

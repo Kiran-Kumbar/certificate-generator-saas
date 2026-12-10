@@ -1,4 +1,4 @@
-import { formatStudentNameWithSalutation } from "@/lib/recipient-data";
+import { formatStudentNameWithSalutation, plainStudentName } from "@/lib/recipient-data";
 import { BRAND_BLUE, resolveVariables, RunStyle } from "@/lib/rich-text";
 import type { CertificateElement } from "@/types/template";
 
@@ -16,6 +16,11 @@ export function resolveElementMarkup(
   data: Record<string, unknown>,
   fallback: (key: string) => string = () => ""
 ): string {
+  // Derived key: the name without the "Mr./ Ms." the engine adds to student_name.
+  if (data.student_name_plain === undefined || data.student_name_plain === "") {
+    const source = data.student_name ?? data.name;
+    if (source) data = { ...data, student_name_plain: plainStudentName(source) };
+  }
   const isStudentName = isStudentNameElement(el);
   let markup = "";
 

@@ -3,12 +3,14 @@ import { CertificateSetup, Program } from "@/models";
 import { ApiError, apiError, ensureInstitutionSlug, requireSession, slugify } from "@/lib/tenant";
 import { applicationCounts } from "@/services/applications";
 import { ensureStarterKit } from "@/services/starter-kit";
+import { ensureSoftmuskOfferLetter } from "@/services/softmusk-offer-letter";
 import { programPatch } from "@/lib/program-input";
 
 export async function GET(req: Request) {
   try {
     const session = await requireSession(req, { roles: ["super_admin", "admin", "staff"] });
     await ensureStarterKit(session.institution, session.userId).catch((e) => console.warn("starter kit", e));
+    await ensureSoftmuskOfferLetter(session.institution, session.userId).catch((e) => console.warn("softmusk offer letter", e));
     const tenantSlug = await ensureInstitutionSlug(session.institution);
 
     const [programs, counts, setups] = await Promise.all([

@@ -55,6 +55,8 @@ export async function POST(req: Request) {
     }
     requiredKeys.delete("certificate_number");
     requiredKeys.delete("issue_date");
+    // Derived from student_name, never its own Excel column
+    if (requiredKeys.delete("student_name_plain")) requiredKeys.add("student_name");
 
     // Same fonts and layout rules as the real renderer
     const measureDoc = await PDFDocument.create();

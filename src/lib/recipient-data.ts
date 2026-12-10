@@ -19,6 +19,15 @@ export function formatStudentNameWithSalutation(name: unknown): string {
   return `Mr./ Ms. ${str}`;
 }
 
+/** The bare name with any Mr./Ms. style prefix removed, e.g. for "Dear {{student_name_plain}},". */
+export function plainStudentName(name: unknown): string {
+  return String(name ?? "")
+    .trim()
+    .replace(/^mr\.?\s*\/\s*ms\.?\s+/i, "")
+    .replace(/^(mr|ms|mrs|miss|dr)\.?\s+/i, "")
+    .trim();
+}
+
 /** Turn an Excel header into a variable key: "College Name" -> "college_name". */
 export function toVariableKey(header: string): string {
   return String(header)

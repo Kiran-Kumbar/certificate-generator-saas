@@ -1,4 +1,5 @@
 import { runOnce } from "@/lib/once";
+import { ensureSoftmuskOfferLetter } from "@/services/softmusk-offer-letter";
 import { NextResponse } from "next/server";
 import mongoose from "mongoose";
 import { CertificateSetup, Program, Template, type DocumentKind } from "@/models";
@@ -217,6 +218,7 @@ export async function GET(req: Request) {
       await runOnce(`softmusk-setups:${institutionId}`, () => seedSoftmuskSetups(institutionId, session.userId));
     }
     await ensureStarterKit(session.institution, session.userId);
+    await ensureSoftmuskOfferLetter(session.institution, session.userId);
 
     const kindParam = new URL(req.url).searchParams.get("kind");
     const filter: Record<string, unknown> = { institutionId };

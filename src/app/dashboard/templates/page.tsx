@@ -119,6 +119,7 @@ interface Asset {
 // Variables offered in the text editor. Any other Excel column can be added as a custom key.
 const TEMPLATE_VARIABLES: EditorVariable[] = [
   { key: "student_name", label: "Student Name" },
+  { key: "student_name_plain", label: "Name (no Mr./Ms.)" },
   { key: "reg_no", label: "Register No" },
   { key: "college_name", label: "College / School" },
   { key: "dept", label: "Department" },
@@ -126,6 +127,7 @@ const TEMPLATE_VARIABLES: EditorVariable[] = [
   { key: "course", label: "Course" },
   { key: "start_date", label: "Start Date" },
   { key: "end_date", label: "End Date" },
+  { key: "duration", label: "Duration" },
   { key: "certificate_number", label: "Certificate No" },
   { key: "issue_date", label: "Issue Date" },
 ];
@@ -1159,6 +1161,7 @@ export default function TemplateEditorPage() {
   const previewData = useMemo<Record<string, unknown>>(
     () => ({
       ...SAMPLE_STUDENTS[sampleStudentIdx],
+      duration: "4 months",
       issue_date: formatCertificateDate(new Date().toISOString().slice(0, 10)),
     }),
     [sampleStudentIdx]

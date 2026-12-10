@@ -70,6 +70,17 @@ function canvasFamilyFor(fontFamily: string, kind: FontKind): string {
 // Characters the PDF standard fonts (WinAnsi encoding) can draw beyond Latin-1
 const WIN_ANSI_EXTRAS = new Set(Array.from("€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ"));
 
+/**
+ * Width of text as drawText actually paints it. pdf-lib's widthOfTextAtSize applies
+ * kerning but drawText does not, so summing per character keeps the next run from
+ * overlapping (e.g. "offer with <b>Name</b>" losing its space).
+ */
+function drawnWidth(font: PDFFont, text: string, size: number): number {
+  let width = 0;
+  for (const ch of text) width += font.widthOfTextAtSize(ch, size);
+  return width;
+}
+
 /** Make text drawable with the PDF standard fonts without throwing. */
 function toPdfSafeText(text: string): string {
   const replaced = text
@@ -523,7 +534,7 @@ export async function generateCertificateEngine(
         const pdfFrags = line.map((frag) => {
           const font = pdfFontFor(frag);
           const cleanText = toPdfSafeText(frag.text);
-          return { ...frag, font, cleanText, width: font.widthOfTextAtSize(cleanText, finalFontSize) };
+          return { ...frag, font, cleanText, width: drawnWidth(font, cleanText, finalFontSize) };
         });
         let pdfX = alignStart(pdfFrags.reduce((s, f) => s + f.width, 0));
         const pdfY = docHeight - baseline;
