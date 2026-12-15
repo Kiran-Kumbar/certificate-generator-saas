@@ -442,6 +442,11 @@ export default function HomePage() {
                   Sign in
                 </Link>
               </li>
+              <li>
+                <a href="https://onqeva.in/" className="inline-flex min-h-11 items-center px-2 hover:text-slate-900">
+                  Onqeva software studio
+                </a>
+              </li>
             </ul>
           </nav>
         </div>

@@ -422,6 +422,10 @@ export default function VerificationPage({ params }: { params: Promise<{ code: s
           Multi-Tenant Cryptographic Authenticity Network •{" "}
           <a href="https://smc.onqeva.in" target="_blank" rel="noopener noreferrer" className="hover:underline text-slate-500 font-medium">
             smc.onqeva.in
+          </a>{" "}
+          • by{" "}
+          <a href="https://onqeva.in/" target="_blank" rel="noopener" className="hover:underline text-slate-500 font-medium">
+            Onqeva
           </a>
         </p>
       </footer>
